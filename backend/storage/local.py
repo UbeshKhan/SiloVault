@@ -82,6 +82,7 @@ from __future__ import annotations
 
 import dataclasses
 import errno
+import hashlib
 import json
 import mimetypes
 import os
@@ -92,11 +93,13 @@ import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 
+from backend.config import settings
 from .errors import (
     StorageConflictError,
     StorageError,
     StorageNotFoundError,
     StoragePermissionError,
+    StorageQuotaExceededError,
     StorageUnavailableError,
 )
 from .interfaces import StorageOperations
@@ -316,13 +319,13 @@ class LocalAdapter(StorageOperations):
         *,
         name: str | None = None,
         logical_path: str | None = None,
+        sha256: str | None = None,
     ) -> ProviderFileRecord:
         """Build a ProviderFileRecord from a physical file on disk.
 
         ``name`` and ``logical_path`` are metadata; when unknown (e.g. during
         restore, where only the physical filename is persisted) they fall
-        back to the storage filename.  ``sha256`` is left ``None`` — the
-        authoritative hash is the one registered in the database.
+        back to the storage filename.
         """
         stat = path.stat()
         return ProviderFileRecord(
@@ -331,6 +334,7 @@ class LocalAdapter(StorageOperations):
             logical_path=logical_path or f"/{provider_file_id}",
             mime_type=self._guess_mime(path.name, name or ""),
             size_bytes=stat.st_size,
+            sha256=sha256,
             modified_at=datetime.fromtimestamp(stat.st_mtime, tz=timezone.utc),
         )
 
@@ -617,6 +621,162 @@ class LocalAdapter(StorageOperations):
             ) from exc
 
         return self._describe(final_path, storage_filename, name=name, logical_path=logical_path)
+
+    def upload_from_file(
+        self,
+        file_path: str,
+        name: str,
+        logical_path: str,
+        *,
+        sha256: str | None = None,
+        size_bytes: int | None = None,
+    ) -> ProviderFileRecord:
+        """Store a file from disk in the storage root under a server-generated UUID name.
+
+        Reads the source file in bounded 1 MiB chunks, computes SHA-256
+        incrementally, and enforces the configured size cap during the read
+        loop.  The write pattern (temp file + fsync + atomic hard-link publish)
+        is identical to :meth:`upload` so interrupted uploads never produce
+        partially written destination files.
+
+        Parameters
+        ----------
+        file_path : str
+            Path to the file on disk to upload.
+        name : str
+            Original user-facing filename.
+        logical_path : str
+            Logical path within the provider namespace.
+        sha256 : str, optional
+            Pre-computed SHA-256 hex digest. If not computed incrementally
+            during the read, this may be left ``None`` and will be
+            recomputed from the buffered chunks.
+        size_bytes : int, optional
+            Expected file size in bytes. If not provided, determined from
+            the source file size.
+
+        Returns
+        -------
+        ProviderFileRecord
+            Normalized record describing the newly stored file.
+
+        Raises
+        ------
+        StorageConflictError
+            If the generated storage filename already exists.
+        StorageQuotaExceededError
+            If the file exceeds the configured maximum upload size.
+        StoragePermissionError
+            If the storage root is not writable.
+        StorageUnavailableError
+            On any other filesystem failure during the write.
+        FileNotFoundError
+            If the source file does not exist.
+        """
+        source = Path(file_path)
+        if not source.exists():
+            raise FileNotFoundError(f"Upload file not found: {file_path}")
+
+        # Determine expected size from source file if not provided
+        if size_bytes is None:
+            size_bytes = source.stat().st_size
+
+        # Enforce size cap before reading
+        max_size = settings.max_upload_size_bytes
+        if size_bytes > max_size:
+            raise StorageQuotaExceededError(
+                detail=f"File size ({size_bytes} bytes) exceeds maximum upload limit ({max_size} bytes)",
+                provider="LOCAL",
+            )
+
+        # Use provided sha256 or compute from scratch
+        if sha256 is None:
+            sha256 = ""
+
+        # Server-generated storage filename
+        storage_filename = f"{uuid.uuid4().hex}{self._pick_extension(logical_path, name)}"
+        final_path = self._root / storage_filename
+
+        if final_path.exists():
+            raise StorageConflictError(
+                detail=f"Storage filename collision: {storage_filename!r}",
+                provider="LOCAL",
+            )
+
+        temp_path = self._root / f".{uuid.uuid4().hex}.part"
+
+        try:
+            # Read in bounded chunks, write to temp file, and hash incrementally
+            chunk_size = 1048576  # 1 MiB
+            sha256_hasher = hashlib.sha256()
+            total_read = 0
+
+            with temp_path.open("wb") as handle:
+                with source.open("rb") as infile:
+                    while True:
+                        chunk = infile.read(chunk_size)
+                        if not chunk:
+                            break
+                        total_read += len(chunk)
+                        if total_read > max_size:
+                            # Size cap exceeded during read; clean up and fail
+                            handle.close()
+                            self._remove_temp_safely(temp_path)
+
+                            raise StorageQuotaExceededError(
+                                detail=f"Upload file exceeds maximum size ({max_size} bytes)",
+                                provider="LOCAL",
+                            )
+                        sha256_hasher.update(chunk)
+                        handle.write(chunk)
+                        handle.flush()
+                        os.fsync(handle.fileno())
+
+            # Cross-platform atomic no-overwrite publication:
+            # os.link fails with FileExistsError if destination exists (Windows & POSIX).
+            try:
+                os.link(temp_path, final_path)
+            except FileExistsError as exc:
+                self._remove_temp_safely(temp_path)
+                raise StorageConflictError(
+                    detail=f"Storage filename collision: {storage_filename!r}",
+                    provider="LOCAL",
+                ) from exc
+            except PermissionError as exc:
+                # Hard-link publication denied by filesystem permissions.
+                self._remove_temp_safely(temp_path)
+                raise StoragePermissionError(
+                    detail="Storage root is not writable",
+                    provider="LOCAL",
+                ) from exc
+            except OSError as exc:
+                # Hard-link publication unsupported (e.g. some network filesystems).
+                # Do NOT fall back to replace() — it can overwrite on POSIX.
+                # Clean up temp file and raise a normalized error.
+                self._remove_temp_safely(temp_path)
+                raise StorageUnavailableError(
+                    detail=(
+                        "Atomic no-overwrite publication not supported on this filesystem. "
+                        "Upload cannot proceed without overwrite guarantee."
+                    ),
+                    provider="LOCAL",
+                ) from exc
+            finally:
+                # Best-effort cleanup of the temp file (already linked/unlinked).
+                self._remove_temp_safely(temp_path)
+
+        except StorageQuotaExceededError:
+            # Clean up any partial temp file
+            try:
+                self._remove_temp_safely(temp_path)
+            except Exception:
+                pass
+            raise
+
+        actual_sha256 = sha256_hasher.hexdigest() if sha256_hasher else sha256 or ""
+        return self._describe(
+            final_path, storage_filename, name=name, logical_path=logical_path, sha256=actual_sha256
+        )
 
     def download(self, provider_file_id: str) -> bytes:
         """Return the raw bytes of a stored file.

@@ -14,6 +14,7 @@ these interfaces.
 
 Deletion safety protocol
 ------------------------
+
 The approved deletion workflow is a three-phase transaction coordinated by the
 service/API layer:
 
@@ -24,14 +25,15 @@ service/API layer:
 2. Database deletion + commit in the service/API layer.
 
 3a. On commit success: ``adapter.cleanup(quarantine_id)`` — permanently remove
-     the quarantined file.
+   the quarantined file.
 3b. On commit failure: rollback, then ``adapter.restore(quarantine_id)`` — move
-     the file back to its original location so no physical file is orphaned.
+   the file back to its original location so no physical file is orphaned.
 
 The adapter never touches the database; it only performs physical filesystem or
 cloud operations.  This keeps the interface provider-neutral: LocalAdapter moves
 files within the local quarantine directory, while cloud adapters map the same
 three operations onto their trash / recycle-bin semantics.
+
 """
 
 from __future__ import annotations
@@ -61,7 +63,7 @@ class StorageOperations(ABC):
         name : str
             Original user-facing filename.
         logical_path : str
-            Logical path within the provider namespace (e.g. ``"/Invoices/2026.pdf"``).
+            Logical path within the provider namespace (e.g. "/Invoices/2026.pdf").
 
         Returns
         -------
@@ -77,6 +79,78 @@ class StorageOperations(ABC):
             If the provider reports insufficient remaining capacity.
         """
         ...
+
+    def upload_from_file(
+        self,
+        file_path: str,
+        name: str,
+        logical_path: str,
+        *,
+        sha256: str | None = None,
+        size_bytes: int | None = None,
+    ) -> ProviderFileRecord:
+        """Optional: upload a file from disk with incremental SHA-256 hashing.
+
+        Reads the file in bounded chunks, computes SHA-256 incrementally, and
+        enforces a size cap during the read loop.  Default implementation reads
+        the entire file into memory and calls ``self.upload()``, preserving
+        backward compatibility.
+
+        Parameters
+        ----------
+        file_path : str
+            Path to the file on disk to upload.
+        name : str
+            Original user-facing filename.
+        logical_path : str
+            Logical path within the provider namespace.
+        sha256 : str, optional
+            Pre-computed SHA-256 hex digest. If not provided, computed
+            incrementally during the read.
+        size_bytes : int, optional
+            Expected file size in bytes. If not provided, determined from
+            the file.
+
+        Returns
+        -------
+        ProviderFileRecord
+            Normalized record describing the newly stored file.
+
+        Raises
+        ------
+        StorageConflictError
+            If a file with the same logical path already exists.
+        StorageQuotaExceededError
+            If the provider reports insufficient remaining capacity.
+        """
+        # Default fallback: read file into memory and call self.upload()
+        import hashlib
+        from pathlib import Path
+
+        p = Path(file_path)
+        if not p.exists():
+            raise FileNotFoundError(f"Upload file not found: {file_path}")
+
+        # Read entire file (default fallback)
+        file_data = p.read_bytes()
+        actual_size = len(file_data)
+
+        # Compute SHA-256 if not provided
+        if sha256 is None:
+            sha256 = hashlib.sha256(file_data).hexdigest()
+
+        # Use provided or actual size
+        final_size = size_bytes if size_bytes is not None else actual_size
+
+        # Enforce size cap
+        max_size = settings.max_upload_size_bytes
+        if final_size > max_size:
+            raise StorageQuotaExceededError(
+                detail=f"File size ({final_size} bytes) exceeds maximum upload limit ({max_size} bytes)",
+                provider=self.provider,
+            )
+
+        return self.upload(file_data, name, logical_path)
 
     @abstractmethod
     def download(self, provider_file_id: str) -> bytes:
@@ -132,12 +206,6 @@ class StorageOperations(ABC):
         -------
         ProviderFileRecord
             Updated record reflecting the new path.
-
-        Raises
-        ------
-        StorageConflictError
-            If the target path is occupied and the provider does not allow
-            overwriting.
         """
         ...
 
@@ -148,7 +216,7 @@ class StorageOperations(ABC):
         Phase 1 of the approved deletion safety protocol.  The service/API layer
         calls this BEFORE committing a database deletion.  The returned
         identifier is recorded alongside the database row so it can be passed
-        verbatim to :meth:`restore` and :meth:`cleanup`.
+        verbatim to ``restore`` and ``cleanup``.
 
         The adapter performs only a physical move (filesystem or cloud trash); it
         does **not** touch the database.
@@ -157,7 +225,7 @@ class StorageOperations(ABC):
         -------
         str
             Quarantine location identifier.  Opaque to SiloVault — handed back
-            unchanged to :meth:`restore` and :meth:`cleanup`.
+            unchanged to ``restore`` and ``cleanup``.
 
         Raises
         ------
@@ -171,7 +239,7 @@ class StorageOperations(ABC):
         """Restore a quarantined file back to its original location.
 
         Phase 3b of the deletion safety protocol.  Called by the service/API layer
-        when a database transaction fails AFTER :meth:`quarantine` succeeded, so
+        when a database transaction fails AFTER ``quarantine`` succeeded, so
         the physical file is not orphaned by a half-committed deletion.
 
         Returns
@@ -210,7 +278,7 @@ class StorageLifecycle(ABC):
     filesystem backend.
 
     Cloud adapters that require sign-in, token rotation, or session cleanup
-    should implement both :class:`StorageOperations` and this ABC.
+    should implement both ``StorageOperations`` and this ABC.
     """
 
     @abstractmethod

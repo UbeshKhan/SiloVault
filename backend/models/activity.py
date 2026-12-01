@@ -79,9 +79,13 @@ class ActivityRecord(Base):
     )
 
     __table_args__ = (
-        # Composite index supporting the dominant "ORDER BY timestamp DESC"
-        # access pattern used by the activity API.
-        Index("ix_activity_records_timestamp", "timestamp"),
+        # Composite index supporting the dominant "ORDER BY timestamp DESC,
+        # id DESC" access pattern used by the activity API, and the keyset
+        # (row-value) cursor predicate added in T5.2.  ``timestamp`` is the
+        # leading column, so this index also covers every query the old
+        # single-column timestamp index served; that index was dropped in the
+        # same migration (88a88392b380) to avoid a redundant duplicate.
+        Index("ix_activity_records_timestamp_id", "timestamp", "id"),
         Index("ix_activity_records_action_type", "action_type"),
         Index("ix_activity_records_provider", "provider"),
     )

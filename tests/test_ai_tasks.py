@@ -33,7 +33,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ALEMBIC_INI = REPO_ROOT / "alembic.ini"
 
 # Current Alembic head (updated by each new migration).
-EXPECTED_AI_HEAD = "b7c4e1a92f30"
+EXPECTED_AI_HEAD = "88a88392b380"
 
 # Columns the model declares on ai_tasks.
 EXPECTED_AI_COLUMNS = {

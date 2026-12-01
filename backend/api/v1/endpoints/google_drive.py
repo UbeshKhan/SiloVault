@@ -559,10 +559,17 @@ async def get_connection_status():
             "message": "Stored credentials are no longer valid. Please reconnect.",
         }
     except Exception as exc:
+        # Log only a fixed message and the exception class name — never the
+        # exception message, traceback, token, account reference, or private
+        # path (HVSA C3 final logging sanitization).
+        logger.error(
+            "Unexpected token refresh failure in Google Drive status endpoint (%s)",
+            type(exc).__name__,
+        )
         return {
             "connected": True,
             "status": "degraded",
-            "message": f"Connection exists but token refresh failed: {exc}",
+            "message": "Connection exists but token refresh failed. Please reconnect.",
         }
 
 

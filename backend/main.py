@@ -11,6 +11,7 @@ from backend.api.v1.endpoints.google_drive import (
     _set_startup_auth_failure as _set_gdrive_startup_failure,
 )
 from backend.api.v1.endpoints.storage_accounts import restore_managed_adapters
+from backend.api.v1.middleware.upload_limit import UploadSizeLimitMiddleware
 from backend.storage.account_adapter_manager import adapter_manager as default_adapter_manager
 from backend.ai.bootstrap import configure_ai_model_services
 from backend.ai.lifecycle import start_ai_worker, stop_ai_worker
@@ -216,8 +217,11 @@ app = FastAPI(
     lifespan=lifespan,
 )
 
-# Development CORS: allow frontend (localhost:3000) to call backend (127.0.0.1:8000)
-# Narrowly scoped to known development origins only.
+# Upload size limit middleware (T5.3a): added first (outermost) so short-circuited
+# 413 responses flow through it and get wrapped by CORS.
+app.add_middleware(UploadSizeLimitMiddleware)
+
+# CORS middleware: inner to UploadSizeLimitMiddleware.
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[

@@ -31,6 +31,8 @@ from backend.ai.text_extraction import (
 )
 from backend.models.ai_task import AiTask
 from backend.models.unified_file import UnifiedFileRecord
+from backend.storage.account_adapter_manager import AccountAdapterManager
+from backend.storage.file_account_resolution import resolve_file_adapter
 from backend.storage.registry import lookup as registry_lookup
 
 #: Task type handled by :class:`TextClassificationProcessor`.  It matches the
@@ -99,6 +101,7 @@ class _TaskSnapshot:
     task_id: str
     file_id: str
     provider: str
+    provider_account_id: Optional[str]
     provider_file_id: str
     name: str
     mime_type: str
@@ -131,11 +134,16 @@ class TextClassificationProcessor:
         extraction_service: Optional[TextExtractionService] = None,
         storage_lookup: Optional[Callable[[str], tuple[Any, Any]]] = None,
         max_bytes: Optional[int] = None,
+        account_adapter_manager: Optional[AccountAdapterManager] = None,
     ) -> None:
         if not callable(session_factory):
             raise TypeError("session_factory must be callable")
         if not callable(getattr(execution_service, "classify_text", None)):
             raise TypeError("execution_service must provide classify_text()")
+        if account_adapter_manager is not None and not callable(
+            getattr(account_adapter_manager, "resolve", None)
+        ):
+            raise TypeError("account_adapter_manager must provide resolve()")
         if extraction_service is None:
             extraction_service = TextExtractionService()
         if not callable(getattr(extraction_service, "extract", None)):
@@ -157,6 +165,7 @@ class TextClassificationProcessor:
         self._execution = execution_service
         self._extraction = extraction_service
         self._storage_lookup = storage_lookup
+        self._account_adapter_manager = account_adapter_manager
         self._max_bytes = max_bytes
 
     @property
@@ -182,7 +191,7 @@ class TextClassificationProcessor:
         if snapshot.size_bytes > self._max_bytes:
             raise _oversized(snapshot, self._max_bytes)
 
-        adapter = self._resolve_adapter(snapshot.provider)
+        adapter = self._resolve_adapter(snapshot)
         content = adapter.download(snapshot.provider_file_id)
         extracted = self._extraction.extract(content, snapshot.name, snapshot.mime_type)
         scores = self._execution.classify_text(extracted.text)
@@ -216,6 +225,7 @@ class TextClassificationProcessor:
                 task_id=task.id,
                 file_id=record.id,
                 provider=record.provider,
+                provider_account_id=record.provider_account_id,
                 provider_file_id=record.provider_file_id,
                 name=record.name,
                 mime_type=record.mime_type,
@@ -224,9 +234,13 @@ class TextClassificationProcessor:
         finally:
             db.close()
 
-    def _resolve_adapter(self, provider: str) -> Any:
-        adapter, _capabilities = self._storage_lookup(provider)
-        return adapter
+    def _resolve_adapter(self, snapshot: _TaskSnapshot) -> Any:
+        return _resolve_snapshot_adapter(
+            self._session_factory,
+            snapshot,
+            storage_lookup=self._storage_lookup,
+            manager=self._account_adapter_manager,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -253,11 +267,16 @@ class ImageDescriptionProcessor:
         *,
         storage_lookup: Optional[Callable[[str], tuple[Any, Any]]] = None,
         max_bytes: Optional[int] = None,
+        account_adapter_manager: Optional[AccountAdapterManager] = None,
     ) -> None:
         if not callable(session_factory):
             raise TypeError("session_factory must be callable")
         if not callable(getattr(execution_service, "describe_image", None)):
             raise TypeError("execution_service must provide describe_image()")
+        if account_adapter_manager is not None and not callable(
+            getattr(account_adapter_manager, "resolve", None)
+        ):
+            raise TypeError("account_adapter_manager must provide resolve()")
         if storage_lookup is None:
             storage_lookup = registry_lookup
         if not callable(storage_lookup):
@@ -272,6 +291,7 @@ class ImageDescriptionProcessor:
         self._session_factory = session_factory
         self._execution = execution_service
         self._storage_lookup = storage_lookup
+        self._account_adapter_manager = account_adapter_manager
         self._max_bytes = max_bytes
 
     @property
@@ -298,7 +318,7 @@ class ImageDescriptionProcessor:
 
         _require_supported_image_type(snapshot.mime_type)
 
-        adapter = self._resolve_adapter(snapshot.provider)
+        adapter = self._resolve_adapter(snapshot)
         content = adapter.download(snapshot.provider_file_id)
         try:
             result = self._execution.describe_image(content, snapshot.mime_type)
@@ -335,6 +355,7 @@ class ImageDescriptionProcessor:
                 task_id=task.id,
                 file_id=record.id,
                 provider=record.provider,
+                provider_account_id=record.provider_account_id,
                 provider_file_id=record.provider_file_id,
                 name=record.name,
                 mime_type=record.mime_type,
@@ -343,9 +364,13 @@ class ImageDescriptionProcessor:
         finally:
             db.close()
 
-    def _resolve_adapter(self, provider: str) -> Any:
-        adapter, _capabilities = self._storage_lookup(provider)
-        return adapter
+    def _resolve_adapter(self, snapshot: _TaskSnapshot) -> Any:
+        return _resolve_snapshot_adapter(
+            self._session_factory,
+            snapshot,
+            storage_lookup=self._storage_lookup,
+            manager=self._account_adapter_manager,
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -357,6 +382,37 @@ def _validate_task_id(task_id: str) -> str:
     if not isinstance(task_id, str) or not task_id.strip():
         raise ValueError("task_id must be a non-empty string")
     return task_id.strip()
+
+
+def _resolve_snapshot_adapter(
+    session_factory: Callable[[], Any],
+    snapshot: _TaskSnapshot,
+    *,
+    storage_lookup: Callable[[str], tuple[Any, Any]],
+    manager: Optional[AccountAdapterManager],
+) -> Any:
+    """Resolve the storage adapter for a task's file snapshot.
+
+    Legacy records (``provider_account_id is None``) keep the pre-existing
+    provider-registry behaviour.  Managed records resolve through exactly
+    their own storage account via
+    :func:`backend.storage.file_account_resolution.resolve_file_adapter`:
+    the account must exist, belong to the snapshot's provider, and currently
+    provide an adapter.  Any failure propagates as a typed storage error and
+    never falls back to the legacy registry.
+
+    The database session is opened for the resolution only and closed before
+    the processor downloads anything.
+    """
+    if snapshot.provider_account_id is None:
+        adapter, _capabilities = storage_lookup(snapshot.provider)
+        return adapter
+
+    db = session_factory()
+    try:
+        return resolve_file_adapter(db, snapshot, manager=manager)
+    finally:
+        db.close()
 
 
 # ---------------------------------------------------------------------------

@@ -105,7 +105,7 @@ To minimize footprint, SiloVault should implement an "AI Model Pack" system:
 - Runtime RAM usage during model load and inference (unmeasured).
 - Whether the existing Florence-2 adapter exposes tasks beyond `<DETAILED_CAPTION>` (currently hardcoded).
 
-**Test status:** the AI vision/OCR/pack tests are mocked integration-contract tests. They exercise code paths without real model weights and do not validate real inference quality, latency, or RAM usage. The "41/41" figure cited at the AI-M5.7 checkpoint is **historical**; modules have been added since (for example the canonical `tests/test_m53_florence2_inference.py`, 8 tests), and the latest full-suite baseline is 1792 passed, 3 skipped, 1 warning (26 November 2026).
+**Test status:** the AI vision/OCR/pack tests are mocked integration-contract tests. They exercise code paths without real model weights and do not validate real inference quality, latency, or RAM usage. The "41/41" figure cited at the AI-M5.7 checkpoint is **historical**; modules have been added since (for example the canonical `tests/test_m53_florence2_inference.py`, 8 tests), and the latest full-suite baseline is 1923 passed, 5 skipped, 7 warnings (27 November 2026).
 
 **Next Step:**
 1. Authorize testing of Florence-2 Base (already integrated).

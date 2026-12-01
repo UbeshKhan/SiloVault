@@ -37,25 +37,35 @@ from collections.abc import MutableMapping
 from typing import Any, Callable, Iterator, Optional
 
 from fastapi import APIRouter, Depends, HTTPException
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from backend.api.v1.endpoints import google_drive as google_drive_endpoints
 from backend.config import settings
 from backend.database import get_db
+from pathlib import Path
+
 from backend.models import StorageAccount
+from backend.models.pending_deletion import PendingDeletion
+from backend.models.unified_file import UnifiedFileRecord
 from backend.storage.account_adapter_manager import adapter_manager
 from backend.storage.account_manager import (
     AccountManager,
     AccountStatus,
     _validate_provider_id,
 )
+from backend.storage.adapter_factory import AdapterFactory, SUPPORTED_PROVIDER_IDS
 from backend.storage.credentials import (
     CredentialStorageError,
     delete_google_drive_credentials,
     has_google_drive_credentials,
     load_google_drive_credentials,
 )
-from backend.storage.errors import StorageAuthenticationError, StorageUnavailableError
+from backend.storage.errors import (
+    StorageAuthenticationError,
+    StorageError,
+    StorageUnavailableError,
+)
 from backend.schemas import (
     StorageAccountCreate,
     StorageAccountListResponse,
@@ -63,6 +73,7 @@ from backend.schemas import (
     StorageAccountUpdate,
 )
 from backend.storage.google_drive import GoogleDriveAdapter
+from backend.storage.interfaces import StorageOperations
 
 logger = logging.getLogger(__name__)
 
@@ -197,7 +208,7 @@ def _account_lock(account_id: str) -> Iterator[None]:
 
 
 def _set_managed_adapter(
-    account_id: str, adapter: Optional[GoogleDriveAdapter]
+    account_id: str, adapter: Optional[StorageOperations]
 ) -> None:
     """Store or clear the in-memory adapter for a managed account."""
     if adapter is None:
@@ -206,7 +217,7 @@ def _set_managed_adapter(
         adapter_manager.install(account_id, adapter)
 
 
-def _get_managed_adapter(account_id: str) -> Optional[GoogleDriveAdapter]:
+def _get_managed_adapter(account_id: str) -> Optional[StorageOperations]:
     """Return the in-memory adapter for a managed account, if any."""
     with adapter_manager._cache_lock:
         return adapter_manager._cache.get(account_id)
@@ -396,6 +407,17 @@ async def create_storage_account(
     except (TypeError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=str(exc)) from exc
 
+    # Validate provider *support*, not just identifier syntax: a planned but
+    # unimplemented provider must never be persisted as a usable account.
+    if payload.provider_id not in SUPPORTED_PROVIDER_IDS:
+        raise HTTPException(
+            status_code=422,
+            detail=(
+                f"Provider {payload.provider_id!r} is not supported by this build. "
+                "Supported providers: LOCAL, GOOGLE_DRIVE."
+            ),
+        )
+
     _ensure_json_serializable(payload.configuration)
 
     manager = AccountManager(db)
@@ -441,8 +463,56 @@ def _not_found(account_id: str) -> HTTPException:
     )
 
 
+#: Fixed public message for a PATCH that would move a connected LOCAL root.
+_LOCAL_ROOT_LOCKED_DETAIL = (
+    "A connected LOCAL storage account cannot change its storage_root. "
+    "Deactivate the account, update the configuration, then activate it again."
+)
+
+
+def _same_storage_root(current: Any, proposed: Any) -> bool:
+    """Compare two ``storage_root`` values the way the adapter does.
+
+    ``Path`` comparison is used for string-like values so ``/data/x``,
+    ``/data/x/`` and ``Path('/data/x')`` are recognised as the same root; the
+    comparison is lexical and never touches the filesystem.
+    """
+    if isinstance(current, (str, Path)) and isinstance(proposed, (str, Path)):
+        return Path(current) == Path(proposed)
+    return current == proposed
+
+
+def _storage_root_change_requires_deactivation(
+    account: StorageAccount, proposed_configuration: Dict[str, Any]
+) -> bool:
+    """Return True when PATCH would move a connected LOCAL account's root.
+
+    Only LOCAL accounts have a ``storage_root`` lifecycle.  A non-connected
+    account (``pending``/``disconnected``/``error``) has no active adapter, so
+    its configuration may be edited freely and validated by the next
+    activation.  Google Drive and every other provider are unaffected: their
+    configuration is not a storage root and keeps the existing PATCH behavior.
+    """
+    if account.provider_id != _LOCAL_PROVIDER:
+        return False
+    if account.status != AccountStatus.CONNECTED:
+        return False
+
+    current = (
+        account.configuration.get("storage_root")
+        if isinstance(account.configuration, dict)
+        else None
+    )
+    proposed = (
+        proposed_configuration.get("storage_root")
+        if isinstance(proposed_configuration, dict)
+        else None
+    )
+    return not _same_storage_root(current, proposed)
+
+
 @router.patch("/{account_id}", response_model=StorageAccountResponse)
-async def update_storage_account(
+def update_storage_account(
     account_id: str,
     payload: Optional[StorageAccountUpdate] = None,
     db: Session = Depends(get_db),
@@ -466,9 +536,20 @@ async def update_storage_account(
     non-JSON objects are rejected with 422 instead of a 500 or a silently
     invalid document.
 
+    A connected LOCAL account cannot have its ``storage_root`` changed here:
+    the account is currently usable through an adapter built from the
+    validated root, and silently re-pointing it would leave it ``connected``
+    without ever passing activation validation.  Such a change is refused with
+    409 and must follow the supported lifecycle - ``POST
+    .../local/deactivate``, PATCH the configuration, then ``POST
+    .../local/activate``.  The check runs under the same per-account lock as
+    activation and deactivation, so a root cannot change underneath an
+    in-flight activation.  Providers other than LOCAL are unaffected.
+
     Returns:
         200 with the updated account.
         404 if no account has this ID.
+        409 if the change would move a connected LOCAL account's storage root.
         422 if the display name or configuration is invalid.
     """
     changes = payload.model_dump(exclude_unset=True) if payload is not None else {}
@@ -477,33 +558,51 @@ async def update_storage_account(
         _ensure_json_serializable(configuration)
 
     manager = AccountManager(db)
-    if manager.get_account(account_id) is None:
+    account = manager.get_account(account_id)
+    if account is None:
         raise _not_found(account_id)
 
-    try:
-        account = manager.update_account(
-            account_id,
-            display_name=changes.get("display_name"),
-            configuration=configuration,
-            _on_commit=lambda aid: adapter_manager.invalidate_account(aid),
-        )
-    except ValueError as exc:
-        # AccountManager raises before mutating when the row is gone; keep the
-        # public contract a 404 rather than a 422 for that race.
-        db.rollback()
-        if "not found" in str(exc).lower():
-            raise _not_found(account_id) from exc
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except TypeError as exc:
-        db.rollback()
-        raise HTTPException(status_code=422, detail=str(exc)) from exc
-    except Exception:
-        # A failed commit must leave neither a partial update nor an
-        # invalidated cache entry behind.
-        db.rollback()
-        raise
+    def _apply() -> StorageAccountResponse:
+        """Commit the update and map failures to the documented statuses."""
+        try:
+            updated = manager.update_account(
+                account_id,
+                display_name=changes.get("display_name"),
+                configuration=configuration,
+                _on_commit=lambda aid: adapter_manager.invalidate_account(aid),
+            )
+        except ValueError as exc:
+            # AccountManager raises before mutating when the row is gone; keep
+            # the public contract a 404 rather than a 422 for that race.
+            db.rollback()
+            if "not found" in str(exc).lower():
+                raise _not_found(account_id) from exc
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except TypeError as exc:
+            db.rollback()
+            raise HTTPException(status_code=422, detail=str(exc)) from exc
+        except Exception:
+            # A failed commit must leave neither a partial update nor an
+            # invalidated cache entry behind.
+            db.rollback()
+            raise
 
-    return StorageAccountResponse.model_validate(account)
+        return StorageAccountResponse.model_validate(updated)
+
+    if configuration is None or account.provider_id != _LOCAL_PROVIDER:
+        return _apply()
+
+    # Serialise with activation/deactivation for LOCAL accounts only, so the
+    # storage root cannot be swapped while an adapter is being built from it.
+    # The row is re-read under the lock: the status may have changed while this
+    # request was waiting.
+    with _account_lock(account_id):
+        current = manager.get_account(account_id)
+        if current is None:
+            raise _not_found(account_id)
+        if _storage_root_change_requires_deactivation(current, configuration):
+            raise HTTPException(status_code=409, detail=_LOCAL_ROOT_LOCKED_DETAIL)
+        return _apply()
 
 
 # ---------------------------------------------------------------------------
@@ -982,9 +1081,371 @@ def _disconnect_managed_account(account_id: str, db: Session) -> None:
             ) from exc
 
     adapter = _get_managed_adapter(account.id)
-    if adapter is not None:
+    if isinstance(adapter, GoogleDriveAdapter):
         adapter.disconnect()
     _set_managed_adapter(account.id, None)
 
     AccountManager(db).disconnect_account(account.id)
+    return None
+
+
+# ---------------------------------------------------------------------------
+# LOCAL account activation (T3.8 remediation)
+# ---------------------------------------------------------------------------
+
+#: Fixed public message for an unusable LOCAL ``storage_root`` configuration.
+_LOCAL_STORAGE_ROOT_DETAIL = (
+    "A LOCAL storage account requires a non-empty 'storage_root' in its configuration."
+)
+
+
+def _activate_local_account(account_id: str, db: Session) -> dict:
+    """Activate a LOCAL storage account after validating its storage root.
+
+    This is the supported activation path for LOCAL accounts: it is the LOCAL
+    counterpart of the Google Drive OAuth connect flow, not a general status
+    setter.  A client can never choose the resulting status; a successful call
+    always means "validated LOCAL account, now connected".
+
+    Validation order is deliberate:
+
+    1. the account must exist (404) and be a LOCAL account (400) - Google
+       Drive and any other provider keep their existing lifecycle untouched;
+    2. ``configuration['storage_root']`` must be a non-empty string (422);
+    3. the storage root must be creatable/available as a directory (503);
+    4. only then is the adapter built through ``AdapterFactory`` (which applies
+       the same validation) and the account marked ``connected``.
+
+    The adapter is installed in the central ``AccountAdapterManager`` cache
+    under this account's own ID, so account-scoped storage isolation is
+    preserved.  Repeating the call is safe: it revalidates the same
+    configuration and reinstalls the adapter without changing other accounts.
+
+    Returns:
+        200 with safe account metadata on success.
+        400 if the account's provider is not LOCAL.
+        404 if the account does not exist.
+        422 if the storage root configuration is missing or invalid.
+        503 if the storage root cannot be created or used.
+    """
+    account = AccountManager(db).get_account(account_id)
+    if account is None:
+        raise _not_found(account_id)
+    if account.provider_id != _LOCAL_PROVIDER:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                "Only LOCAL storage accounts can be activated through this "
+                "endpoint. Other providers keep their own connection workflow."
+            ),
+        )
+
+    # Capture scalar metadata before any commit expires the ORM instance.
+    provider_id = account.provider_id
+    display_name = account.display_name
+    configuration = account.configuration if isinstance(account.configuration, dict) else {}
+    storage_root = configuration.get("storage_root")
+    if not isinstance(storage_root, (str, Path)) or not str(storage_root).strip():
+        raise HTTPException(status_code=422, detail=_LOCAL_STORAGE_ROOT_DETAIL)
+
+    root = Path(storage_root).expanduser()
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        if not root.is_dir():
+            raise OSError("storage root is not a directory")
+    except OSError as exc:
+        # Never echo the path or the OS error: it can contain server paths.
+        logger.warning(
+            "LOCAL activation: storage root unavailable for account %s (%s)",
+            account_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="The LOCAL storage root is not available.",
+        ) from exc
+
+    try:
+        adapter = AdapterFactory(account).create_adapter()
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=_LOCAL_STORAGE_ROOT_DETAIL) from exc
+    except StorageError as exc:
+        logger.warning(
+            "LOCAL activation: adapter construction failed for account %s (%s)",
+            account_id,
+            type(exc).__name__,
+        )
+        raise HTTPException(
+            status_code=503,
+            detail="The LOCAL storage root is not available.",
+        ) from exc
+
+    AccountManager(db).mark_connected(account_id)
+    _set_managed_adapter(account_id, adapter)
+
+    return {
+        "account_id": account_id,
+        "provider_id": provider_id,
+        "display_name": display_name,
+        "status": AccountStatus.CONNECTED,
+        "connected": True,
+        "storage_root_validated": True,
+        "message": "LOCAL storage account activated.",
+    }
+
+
+@router.post("/{account_id}/local/activate")
+def activate_local_storage_account(
+    account_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Activate a LOCAL storage account (LOCAL counterpart of the OAuth connect).
+
+    Runs under the account's lifecycle lock, so it cannot interleave with a
+    deactivation or with a configuration update by another request: the root
+    that is validated is the root that gets installed.  See
+    :func:`_activate_local_account` for the validation order.
+    """
+    with _account_lock(account_id):
+        return _activate_local_account(account_id, db)
+
+
+@router.post("/{account_id}/local/deactivate")
+def deactivate_local_storage_account(
+    account_id: str,
+    db: Session = Depends(get_db),
+) -> dict:
+    """Deactivate a LOCAL storage account so its storage root can be changed.
+
+    This is the supported way to move a connected LOCAL account to a different
+    ``storage_root``: deactivate, PATCH the configuration, then activate again
+    through ``POST .../local/activate``, which revalidates the new root.
+
+    The account-scoped adapter is evicted *before* the status changes, so no
+    request can keep using an adapter for an account that is no longer active.
+    Files already stored under the previous root are left untouched; only
+    future operations follow the configuration in force at activation time.
+
+    Safe to repeat: a pending or already-disconnected account simply stays
+    ``disconnected`` and its cache entry stays empty.
+
+    Returns:
+        200 with the deactivated account's safe metadata.
+        400 if the account's provider is not LOCAL.
+        404 if the account does not exist.
+    """
+    with _account_lock(account_id):
+        account = AccountManager(db).get_account(account_id)
+        if account is None:
+            raise _not_found(account_id)
+        if account.provider_id != _LOCAL_PROVIDER:
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    "Only LOCAL storage accounts can be deactivated through "
+                    "this endpoint. Other providers keep their own connection "
+                    "workflow."
+                ),
+            )
+
+        provider_id = account.provider_id
+        display_name = account.display_name
+        storage_root_configured = bool(
+            isinstance(account.configuration, dict)
+            and account.configuration.get("storage_root")
+        )
+
+        _set_managed_adapter(account_id, None)
+        AccountManager(db).disconnect_account(account_id)
+
+        return {
+            "account_id": account_id,
+            "provider_id": provider_id,
+            "display_name": display_name,
+            "status": AccountStatus.DISCONNECTED,
+            "connected": False,
+            "storage_root_configured": storage_root_configured,
+            "message": "LOCAL storage account deactivated.",
+        }
+
+
+# ---------------------------------------------------------------------------
+# Account deletion (T3.8 remediation)
+# ---------------------------------------------------------------------------
+
+
+@router.delete("/{account_id}", status_code=204)
+def delete_storage_account(
+    account_id: str,
+    db: Session = Depends(get_db),
+) -> None:
+    """Delete a storage account, but only when nothing depends on it.
+
+    Deletion policy (deliberately conservative):
+
+    * File records referencing the account would become orphaned (download,
+      rename, move and delete would no longer resolve an adapter), so the
+      request is refused with 409 while any exist.  Files are never
+      cascade-deleted here.
+    * Pending deletions referencing the account are refused for the same
+      reason: the recovery service resolves the account to finish cleanup, so
+      deleting it would strand quarantined data.
+    * The account-scoped adapter is dropped before the row is removed, so no
+      request keeps serving a deleted account and a failed delete leaves the
+      cache empty (rebuildable) rather than holding a stale adapter.
+    * The database row is deleted **first**, inside one transaction with its
+      role associations.  The ``ON DELETE RESTRICT`` foreign keys make SQLite
+      itself refuse the delete if any file record or pending deletion still
+      references the account, even one inserted by another process after the
+      check above; such a race surfaces as 409, never as an orphaned row.
+    * Only after the row is permanently gone are the account's own scoped
+      credentials removed (Google Drive only - LOCAL has no keyring entry).
+      A database failure therefore can never leave an existing connected
+      account without credentials.
+    * A keyring cleanup failure after the row is gone is logged and does not
+      turn a completed deletion into an error; the leftover keyring entry is
+      an unavoidable orphan (keyring operations cannot join the SQL
+      transaction).
+    * No physical file, quarantine entry or file metadata is ever deleted by
+      account removal.
+
+    Returns:
+        204 No Content on success.
+        404 if the account does not exist.
+        409 if file records or pending deletions still reference it (the
+            database constraint enforces this independently of the pre-check).
+        500 if the row cannot be deleted; the account, its credentials and its
+            file records are left unchanged in that case.
+    """
+    account = AccountManager(db).get_account(account_id)
+    if account is None:
+        raise _not_found(account_id)
+
+    linked_files = (
+        db.query(UnifiedFileRecord)
+        .filter(UnifiedFileRecord.provider_account_id == account_id)
+        .count()
+    )
+    pending_deletions = (
+        db.query(PendingDeletion)
+        .filter(PendingDeletion.provider_account_id == account_id)
+        .count()
+    )
+    if linked_files or pending_deletions:
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Storage account {account_id!r} is still referenced by "
+                f"{linked_files} file record(s) and {pending_deletions} pending "
+                "deletion(s). Remove or migrate that data through its supported "
+                "workflow before deleting the account."
+            ),
+        )
+
+    provider_id = account.provider_id
+    credentials_ref = (
+        _account_credentials_ref(account)
+        if provider_id == _GOOGLE_DRIVE_PROVIDER
+        else None
+    )
+
+    # Serialise with this account's connect/disconnect flows: a token stored by
+    # a connect that finished after the row was deleted would otherwise leave
+    # an orphaned keyring entry for a non-existent account.
+    with _account_lock(account_id):
+        # Re-check under the lock.  This is still only a courtesy check for a
+        # good error message: the database constraint below is what makes the
+        # guarantee hold across processes.
+        linked_files = (
+            db.query(UnifiedFileRecord)
+            .filter(UnifiedFileRecord.provider_account_id == account_id)
+            .count()
+        )
+        pending_deletions = (
+            db.query(PendingDeletion)
+            .filter(PendingDeletion.provider_account_id == account_id)
+            .count()
+        )
+        if linked_files or pending_deletions:
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Storage account {account_id!r} is still referenced by "
+                    f"{linked_files} file record(s) and {pending_deletions} "
+                    "pending deletion(s). Remove or migrate that data through "
+                    "its supported workflow before deleting the account."
+                ),
+            )
+
+        # Drop the account-scoped adapter before the row disappears, so no
+        # request keeps using it.  If the delete below fails, the account still
+        # exists and the next resolve rebuilds the adapter from the database,
+        # so an emptied cache is always safe.
+        cached_adapter = _get_managed_adapter(account_id)
+        if isinstance(cached_adapter, GoogleDriveAdapter):
+            try:
+                cached_adapter.disconnect()
+            except Exception:  # pragma: no cover - defensive cleanup only
+                logger.warning(
+                    "Failed to close cached adapter for account %s during "
+                    "deletion",
+                    account_id,
+                )
+        _set_managed_adapter(account_id, None)
+
+        # Database row first: it is the point of no return.  ``delete_account``
+        # removes the role associations and the account row in one commit; the
+        # RESTRICT foreign keys make any still-existing reference abort it.
+        try:
+            AccountManager(db).delete_account(account_id)
+        except IntegrityError as exc:
+            # A file record or pending deletion was inserted after the checks
+            # above (another thread or process).  Nothing was deleted.
+            db.rollback()
+            logger.warning(
+                "Storage account %s deletion rejected by the database "
+                "reference constraint",
+                account_id,
+            )
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"Storage account {account_id!r} is still referenced by "
+                    "file records or pending deletions."
+                ),
+            ) from exc
+        except ValueError as exc:
+            db.rollback()
+            raise _not_found(account_id) from exc
+        except Exception as exc:
+            db.rollback()
+            logger.error(
+                "Failed to delete storage account %s (%s)",
+                account_id,
+                type(exc).__name__,
+            )
+            raise HTTPException(
+                status_code=500,
+                detail="Failed to delete the storage account.",
+            ) from exc
+
+        # Past this point the row is permanently gone: the request has
+        # succeeded and no later failure may be reported as a failed deletion.
+        _set_managed_adapter(account_id, None)
+
+        if credentials_ref is not None:
+            try:
+                delete_google_drive_credentials(credentials_ref=credentials_ref)
+            except CredentialStorageError:
+                # Keyring operations cannot join the SQL transaction, so this
+                # is the one unavoidable orphan: the account is gone but its
+                # keyring entry survives.  It is logged (never exposed) and the
+                # deletion still reports success.
+                logger.error(
+                    "Storage account %s was deleted but its scoped keyring "
+                    "entry could not be removed; it is now an orphaned "
+                    "credential entry.",
+                    account_id,
+                )
+
     return None

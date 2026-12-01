@@ -1,4 +1,6 @@
-# SiloVault — Collaboration Workflow
+# SiloVault
+
+> **Note (30 November 2026):** The legacy PWA in rontend/ has been retired. The active frontend is now rontend_next/ (Next.js). References to rontend/ below are historical and no longer active. — Collaboration Workflow
 
 > Two-developer guide for working together on this repository on **GitHub**.
 > Covers branch strategy, pull-request flow, setup steps, and rules that apply
@@ -212,43 +214,32 @@ http://127.0.0.1:8000/docs            # Swagger interactive API docs
 
 ### Start the frontend (port 3000)
 
-The frontend is a plain static PWA (HTML + CSS + ES modules). It requires
-no build step. Two serving options are available.
+The active frontend is the Next.js application in `frontend_next/`. The legacy
+static PWA in the `frontend/` directory was retired in the Phase 4
+frontend migration; its work is preserved read-only at
+`siloT4_temp/FRONTEND_V01/legacy_frontend_backup/`.
 
-#### Option A — `npx serve` (preferred, richer MIME types)
-
-Requires Node.js (`node` and `npx` on PATH). Available on both Windows and
-macOS after installing [nodejs.org](https://nodejs.org).
+The development server rewrites every `/api/v1/...` request to the FastAPI
+backend on `127.0.0.1:8000` (`frontend_next/next.config.mjs`; the target is
+configurable through the SILOVAULT_BACKEND_TARGET environment variable, which
+defaults to the loopback address). Node.js is required (
+`node` and `npx` on PATH).
 
 ```powershell
 # Windows 11 PowerShell
-npx serve frontend -l 3000
+cd frontend_next
+npx next dev -H 127.0.0.1 -p 3000
 ```
 
 ```bash
 # macOS Terminal
-npx serve frontend -l 3000
+cd frontend_next
+npx next dev -H 127.0.0.1 -p 3000
 ```
 
-Open `http://localhost:3000` in a browser.
-
-#### Option B — Python fallback (no Node required)
-
-```powershell
-# Windows 11 PowerShell
-python -m http.server 3000 -d frontend
-```
-
-```bash
-# macOS Terminal
-python -m http.server 3000 -d frontend
-```
-
-> Caveat: Python's built-in HTTP server does not set correct MIME types for
-> JavaScript and may refuse to serve `.js` files when the browser demands
-> `application/javascript`. The ES module imports in `frontend/js/app.js`
-> expect proper MIME types. If you see CORS or MIME-type errors, switch to
-> Option A.
+Open `http://127.0.0.1:3000` in a browser. Both `start.bat` and `start-local.bat`
+at the repository root launch the backend and the frontend together, bound
+to loopback only (127.0.0.1); the launcher never runs database migrations.
 
 ### Stopping servers
 

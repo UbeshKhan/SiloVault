@@ -7,7 +7,7 @@
 > - `backend/ai/florence2_runtime.py` exists as described, and `tests/test_m52_vision_runtime.py` exists but now holds **9** tests rather than the 8 described below.
 > - Of the "Remaining Requirements" list, items 3 (verified `ModelDescriptor` for `microsoft.florence-2-base`) and 4 (wiring into `AiModelServices`) have since been completed: `backend/ai/bootstrap.py` registers the `image_description` capability and initializes the vision runtime during AI bootstrap.
 > - Items 1 (package installation), 2 (lazy-import weights path), and 5 (real-weights integration tests) remain outstanding. Nothing here has been validated with real weights.
-> - The latest verified full-suite baseline is **1792 passed, 3 skipped, 1 warning** (157.86 s), with the preserved duplicate module `tests/test_m52_vision_runtime_new.py` excluded.
+> - The latest verified full-suite baseline is **1923 passed, 5 skipped, 7 warnings** (86.05 s, 27 November 2026), with the preserved duplicate module `tests/test_m52_vision_runtime_new.py` excluded.
 
 ## Modified Files
 

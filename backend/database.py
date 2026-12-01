@@ -65,12 +65,25 @@ engine = create_engine(
 
 # Enable WAL mode and a busy timeout so concurrent local access degrades
 # gracefully instead of raising ``database is locked`` errors immediately.
+#
+# ``PRAGMA foreign_keys=ON`` is set on **every** connection: SQLite defaults it
+# to OFF, which would make the ``ON DELETE RESTRICT`` constraints on
+# ``unified_file_records.provider_account_id`` and
+# ``pending_deletions.provider_account_id`` purely decorative.  Enabling it per
+# connection (rather than once per process) is required because the setting is
+# connection-scoped and each pooled connection starts with it off.
+#
+# This grants database-level referential integrity across threads, sessions and
+# separate application processes: deleting a storage account while any row still
+# references it fails inside SQLite itself, so no pre-check race can create an
+# orphaned reference.
 @event.listens_for(engine, "connect")
 def _set_sqlite_pragma(dbapi_connection, connection_record):  # pragma: no cover
     cursor = dbapi_connection.cursor()
     try:
         cursor.execute("PRAGMA journal_mode=WAL;")
         cursor.execute("PRAGMA busy_timeout=5000;")
+        cursor.execute("PRAGMA foreign_keys=ON;")
     finally:
         cursor.close()
 

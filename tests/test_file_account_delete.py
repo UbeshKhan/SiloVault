@@ -412,12 +412,21 @@ def test_legacy_drive_pending_deletion_keeps_null_account(env):
     assert rows[0].operation_type == "CLEANUP"
 
 
-def test_legacy_unregistered_provider_returns_503(env):
+def test_legacy_planned_provider_returns_controlled_400(env):
+    """BOX is a planned provider: a client error, not "temporarily unavailable".
+
+    Updated by the T3.8 remediation: known-unimplemented providers answer 400
+    with one fixed message on every route, including the legacy registry path.
+    A *supported* provider that is merely unregistered/reachable keeps the
+    sanitized 503 (covered by ``tests/test_legacy_provider_errors.py``).
+    """
     file_id = seed_record(env, "BOX", None, "box-file-1")
 
     response = do_delete(env, file_id)
 
-    assert response.status_code == 503
+    assert response.status_code == 400
+    assert response.json()["detail"] == "The storage provider is not supported by this build."
+    assert "box-file-1" not in response.text
     assert fetch_record(env, file_id) is not None
     assert pending_rows(env) == []
 

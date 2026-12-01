@@ -12,6 +12,7 @@ from typing import Any, Dict, List, Optional
 from sqlalchemy import (
     JSON,
     DateTime,
+    ForeignKey,
     Index,
     Integer,
     String,
@@ -74,8 +75,20 @@ class UnifiedFileRecord(Base):
 
     # Provider identification
     provider: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    #: Managed storage account this record belongs to (NULL = legacy,
+    #: provider-level record).  The database enforces the reference with
+    #: ``ON DELETE RESTRICT``: an account cannot be removed while any file
+    #: record still points at it, even from another process.  Nothing is ever
+    #: cascaded - deleting an account must never delete file metadata.
     provider_account_id: Mapped[Optional[str]] = mapped_column(
-        String(64), nullable=True, index=True
+        String(64),
+        ForeignKey(
+            "storage_accounts.id",
+            ondelete="RESTRICT",
+            name="fk_unified_file_records_provider_account_id",
+        ),
+        nullable=True,
+        index=True,
     )
     provider_file_id: Mapped[str] = mapped_column(String(128), nullable=False)
 
@@ -150,6 +163,12 @@ class UnifiedFileRecord(Base):
         Index("ix_provider_account", "provider", "provider_account_id"),
         Index("ix_provider_checksum", "provider", "sha256"),
         Index("ix_name_path", "name", "logical_path"),
+        # Listing order: ``created_at DESC, id DESC`` (see list_files in
+        # backend/api/v1/endpoints/files.py).  Declared ascending on purpose -
+        # SQLite scans an index backwards, so this satisfies the DESC ordering
+        # without a ``DESC`` keyword.  ``id`` makes the pair a total order, so
+        # equal timestamps have a deterministic position.
+        Index("ix_unified_file_records_created_at_id", "created_at", "id"),
     )
 
     def __repr__(self) -> str:

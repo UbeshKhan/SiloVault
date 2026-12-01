@@ -10,7 +10,7 @@ import uuid
 from datetime import datetime, timezone
 from typing import Optional
 
-from sqlalchemy import Index, Integer, JSON, String, UniqueConstraint, text
+from sqlalchemy import ForeignKey, Index, Integer, JSON, String, UniqueConstraint, text
 from sqlalchemy.orm import Mapped, mapped_column
 
 from backend.database import Base
@@ -43,8 +43,21 @@ class PendingDeletion(Base):
 
     # Resource identity — mirrors UnifiedFileRecord exactly
     provider: Mapped[str] = mapped_column(String(32), nullable=False, index=True)
+    #: Managed storage account that owns the quarantined resource (NULL =
+    #: legacy, provider-level row).  ``ON DELETE RESTRICT`` keeps the recovery
+    #: service able to resolve the account for every queued cleanup, and makes
+    #: the database - not just the API pre-check - refuse account removal while
+    #: a deletion is outstanding.  Never cascaded: cleanup rows must not be
+    #: deleted as a side effect of removing an account.
     provider_account_id: Mapped[Optional[str]] = mapped_column(
-        String(64), nullable=True, index=True
+        String(64),
+        ForeignKey(
+            "storage_accounts.id",
+            ondelete="RESTRICT",
+            name="fk_pending_deletions_provider_account_id",
+        ),
+        nullable=True,
+        index=True,
     )
     provider_file_id: Mapped[str] = mapped_column(String(128), nullable=False)
 

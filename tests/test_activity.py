@@ -435,3 +435,177 @@ def test_full_lifecycle_with_activity_tracking(activity_env):
 
     types = [item["action_type"] for item in act_data["items"]]
     assert types == ["DELETE", "DOWNLOAD", "UPLOAD"]
+
+
+# ---------------------------------------------------------------------------
+# C4 — Activity Details Sanitization (storage_filename / provider_file_id)
+# ---------------------------------------------------------------------------
+
+def test_upload_activity_no_storage_filename(activity_env):
+    """Verify that newly created UPLOAD activity details do not contain storage_filename."""
+    client = activity_env["client"]
+
+    content = b"Upload test data for C4 verification"
+    payload = _upload(client, "c4-test.txt", content)
+
+    # Check activity list endpoint details
+    res = client.get("/api/v1/activity")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["total"] == 1
+    item = data["items"][0]
+    assert item["action_type"] == "UPLOAD"
+    assert item["file_name"] == "c4-test.txt"
+    assert item["provider"] == "LOCAL"
+    assert item["status"] == "SUCCESS"
+    # storage_filename must NOT be present
+    assert "storage_filename" not in item["details"], (
+        "UPLOAD activity details must not contain 'storage_filename'"
+    )
+    # provider_file_id must NOT be present
+    assert "provider_file_id" not in item["details"], (
+        "UPLOAD activity details must not contain 'provider_file_id'"
+    )
+    # size_bytes and sha256 must still be present (preserved metadata)
+    assert item["details"].get("size_bytes") == len(content)
+    assert item["details"].get("sha256") is not None  # sha256 is always computed
+
+
+def test_delete_activity_no_storage_filename(activity_env):
+    """Verify that newly created DELETE activity details do not contain storage_filename."""
+    client = activity_env["client"]
+
+    payload = _upload(client, "c4-delete.txt", b"content to delete")
+    file_id = payload["id"]
+
+    # Delete the file
+    del_res = client.delete(f"/api/v1/files/{file_id}")
+    assert del_res.status_code == 204
+
+    # Verify activity history
+    res = client.get("/api/v1/activity")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["total"] == 2  # upload + delete
+
+    del_act = data["items"][0]
+    assert del_act["action_type"] == "DELETE"
+    assert del_act["file_name"] == "c4-delete.txt"
+    assert del_act["file_id"] is None
+    assert del_act["provider"] == "LOCAL"
+    assert del_act["status"] == "SUCCESS"
+    # storage_filename must NOT be present in DELETE activity details
+    assert "storage_filename" not in del_act["details"], (
+        "DELETE activity details must not contain 'storage_filename'"
+    )
+
+
+def test_rename_activity_no_provider_file_id(activity_env):
+    """Verify that newly created RENAME activity details do not contain provider_file_id."""
+    client = activity_env["client"]
+
+    # Upload a file first
+    payload = _upload(client, "c4-rename.txt", b"rename test content")
+    file_id = payload["id"]
+
+    # Trigger rename
+    rename_res = client.patch(
+        f"/api/v1/files/{file_id}/rename",
+        json={"new_name": "c4-renamed.txt"},
+    )
+    assert rename_res.status_code == 200
+
+    # Verify activity history
+    res = client.get("/api/v1/activity")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["total"] == 2  # upload + rename
+
+    # The rename activity should be the newest (first)
+    rename_act = data["items"][0]
+    assert rename_act["action_type"] == "RENAME"
+    assert rename_act["file_name"] == "c4-rename.txt"
+    assert rename_act["provider"] == "LOCAL"
+    assert rename_act["status"] == "SUCCESS"
+    # provider_file_id must NOT be present in RENAME activity details
+    assert "provider_file_id" not in rename_act["details"], (
+        "RENAME activity details must not contain 'provider_file_id'"
+    )
+    # new_name context should be present (if the endpoint records it in details,
+    # though currently record_activity for RENAME only stores what's in details dict;
+    # this test verifies the provider_file_id removal doesn't break anything)
+
+
+def test_move_activity_no_provider_file_id(activity_env):
+    """Verify that newly created MOVE activity details do not contain provider_file_id."""
+    client = activity_env["client"]
+
+    # Upload a file first
+    payload = _upload(client, "c4-move.txt", b"move test content")
+    file_id = payload["id"]
+
+    # Trigger move
+    move_res = client.patch(
+        f"/api/v1/files/{file_id}/move",
+        json={"target_logical_path": "/Archive/c4-moved.txt"},
+    )
+    assert move_res.status_code == 200
+
+    # Verify activity history
+    res = client.get("/api/v1/activity")
+    assert res.status_code == 200
+    data = res.json()
+    assert data["total"] == 2  # upload + move
+
+    # The move activity should be the newest (first)
+    move_act = data["items"][0]
+    assert move_act["action_type"] == "MOVE"
+    assert move_act["provider"] == "LOCAL"
+    assert move_act["status"] == "SUCCESS"
+    # provider_file_id must NOT be present in MOVE activity details
+    assert "provider_file_id" not in move_act["details"], (
+        "MOVE activity details must not contain 'provider_file_id'"
+    )
+
+
+def test_existing_activity_functionality_unchanged(activity_env):
+    """Comprehensive sanity check: existing activity workflow still works correctly."""
+    client = activity_env["client"]
+
+    # Full lifecycle: upload -> download -> delete
+    upload_payload = _upload(client, "lifecycle-c4.txt", b"lifecycle C4 content")
+    file_id = upload_payload["id"]
+
+    # List files
+    files_res = client.get("/api/v1/files")
+    assert files_res.status_code == 200
+    assert files_res.json()["total"] == 1
+
+    # Download file
+    dl_res = client.get(f"/api/v1/files/{file_id}/download")
+    assert dl_res.status_code == 200
+    assert dl_res.content == b"lifecycle C4 content"
+
+    # Delete file
+    del_res = client.delete(f"/api/v1/files/{file_id}")
+    assert del_res.status_code == 204
+
+    # Check final activity log (3 records: UPLOAD, DOWNLOAD, DELETE)
+    act_res = client.get("/api/v1/activity")
+    assert act_res.status_code == 200
+    act_data = act_res.json()
+    assert act_data["total"] == 3
+
+    types = [item["action_type"] for item in act_data["items"]]
+    assert types == ["DELETE", "DOWNLOAD", "UPLOAD"]
+
+    # Verify each record's details structure is clean
+    for item in act_data["items"]:
+        # No storage_filename should appear in any record's details
+        assert "storage_filename" not in item["details"], (
+            f"storage_filename must not appear in {item['action_type']} activity details"
+        )
+        # No provider_file_id should appear in any record's details
+        assert "provider_file_id" not in item["details"], (
+            f"provider_file_id must not appear in {item['action_type']} activity details"
+        )

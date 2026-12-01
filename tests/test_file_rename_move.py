@@ -540,7 +540,10 @@ def test_rename_activity_logged_with_old_and_new_name(rename_env):
     assert entry["provider"] == "LOCAL"
     assert entry["file_id"] == file_id
     assert entry["details"]["new_name"] == "activity_new.txt"
-    assert entry["details"]["provider_file_id"] == payload["provider_file_id"]
+    # C4 sanitization: provider_file_id must NOT be present in activity details
+    assert "provider_file_id" not in entry["details"], (
+        "RENAME activity details must not contain 'provider_file_id'"
+    )
 
 
 def test_rename_failed_does_not_log_activity(rename_env, fake_gdrive):
@@ -960,7 +963,10 @@ def test_move_activity_logged_with_old_and_new_path(rename_env):
     assert entry["file_id"] == file_id
     assert entry["details"]["old_logical_path"] == payload["logical_path"]
     assert entry["details"]["new_logical_path"] == "/New/Folder/activity.txt"
-    assert entry["details"]["provider_file_id"] == payload["provider_file_id"]
+    # C4 sanitization: provider_file_id must NOT be present in activity details
+    assert "provider_file_id" not in entry["details"], (
+        "MOVE activity details must not contain 'provider_file_id'"
+    )
 
 
 def test_move_failed_does_not_log_activity(rename_env, fake_gdrive):

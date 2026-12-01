@@ -49,6 +49,6 @@ This catalogue provides a modular, offline-capable selection of lightweight AI m
 - **Advanced**: Florence-2 Large-FT (segmentation + grounding).
 
 ## Known Limitations & Validation
-- **Test status:** the AI vision, OCR and pack-manager suites are mocked integration-contract tests; they exercise code paths without real model weights and do not validate real inference quality, latency, or RAM usage. The "41/41" figure quoted in the AI-M5.x checkpoint is **historical**; later test modules have since been added, including the canonical `tests/test_m53_florence2_inference.py` (8 tests). The latest full-suite baseline is 1792 passed, 3 skipped, 1 warning (26 November 2026).
+- **Test status:** the AI vision, OCR and pack-manager suites are mocked integration-contract tests; they exercise code paths without real model weights and do not validate real inference quality, latency, or RAM usage. The "41/41" figure quoted in the AI-M5.x checkpoint is **historical**; later test modules have since been added, including the canonical `tests/test_m53_florence2_inference.py` (8 tests). The latest full-suite baseline is 1923 passed, 5 skipped, 7 warnings (27 November 2026).
 - `local_files_only=True` restricts HF `from_pretrained()` only; it does not guarantee application-wide offline operation.
 - Inference speed, thermal behavior, and RAM usage require benchmarking on target hardware (Intel Core Ultra 9 185H).

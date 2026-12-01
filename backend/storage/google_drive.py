@@ -26,6 +26,7 @@ from google.auth.transport.requests import Request
 from google.oauth2.credentials import Credentials
 from googleapiclient.errors import HttpError
 
+from backend.config import settings
 from .credentials import (
     CredentialStorageError,
     load_google_drive_credentials,
@@ -494,6 +495,172 @@ class GoogleDriveAdapter(StorageOperations, StorageLifecycle):
         )
 
     def download(self, provider_file_id: str) -> bytes:
+        ...
+
+    def upload_from_file(
+        self,
+        file_path: str,
+        name: str,
+        logical_path: str,
+        *,
+        sha256: str | None = None,
+        size_bytes: int | None = None,
+    ) -> ProviderFileRecord:
+        """Upload a file from disk to Google Drive with chunked transfer.
+
+        Opens the source file and passes a file handle to ``MediaIoBaseUpload``,
+        enabling chunked resumable uploads without buffering the entire file in
+        RAM.  The ``Google Drive API`` handles the resumable upload protocol,
+        sending chunks as they arrive from the file handle.
+
+        Parameters
+        ----------
+        file_path : str
+            Path to the file on disk to upload.
+        name : str
+            Original user-facing filename.
+        logical_path : str
+            Logical path within the provider namespace.
+        sha256 : str, optional
+            Pre-computed SHA-256 hex digest. If not provided, computed from
+            the file chunks during the upload.
+        size_bytes : int, optional
+            Expected file size in bytes. If not provided, determined from
+            the source file size.
+
+        Returns
+        -------
+        ProviderFileRecord
+            Normalized record describing the newly stored file.
+
+        Raises
+        ------
+        StorageAuthenticationError
+            If not authenticated with Google Drive.
+        StorageQuotaExceededError
+            If the file exceeds the configured maximum upload size.
+        StorageUnavailableError
+            If Google Drive utilities cannot be imported or provider is unavailable.
+        StorageInvalidResponseError
+            If the Drive API response is malformed.
+        FileNotFoundError
+            If the source file does not exist.
+        """
+        import hashlib
+        from pathlib import Path
+
+        source = Path(file_path)
+        if not source.exists():
+            raise FileNotFoundError(f"Upload file not found: {file_path}")
+
+        # Determine expected size from source file if not provided
+        if size_bytes is None:
+            size_bytes = source.stat().st_size
+
+        # Enforce size cap before upload
+        max_size = settings.max_upload_size_bytes
+        if size_bytes > max_size:
+            raise StorageQuotaExceededError(
+                detail=f"File size ({size_bytes} bytes) exceeds maximum upload limit ({max_size} bytes)",
+                provider="GOOGLE_DRIVE",
+            )
+
+        # Use provided sha256 or we'll compute from chunks during upload
+        if sha256 is None:
+            sha256 = ""
+
+        # Resolve the root folder ID (discovers or creates if absent)
+        root_folder_id = self.get_root_folder_id()
+
+        # Prepare the upload payload using a file handle for chunked transfer
+        try:
+            from googleapiclient.http import MediaIoBaseUpload
+        except ImportError as exc:
+            raise StorageUnavailableError(
+                detail=f"Failed to import Google Drive upload utilities: {exc}",
+                provider="GOOGLE_DRIVE",
+            ) from exc
+
+        # Open the file in binary mode and pass the handle to MediaIoBaseUpload.
+        # This enables chunked/resumable upload without buffering the complete
+        # file in RAM.  The Google Drive API's resumable protocol sends chunks
+        # as they arrive from the file handle.
+        try:
+            file_handle = source.open("rb")
+        except OSError as exc:
+            raise StorageUnavailableError(
+                detail=f"Failed to open upload file: {exc}",
+                provider="GOOGLE_DRIVE",
+            ) from exc
+
+        try:
+            mime_type = self._guess_mime(name)
+            media = MediaIoBaseUpload(
+                file_handle,
+                mimetype=mime_type,
+                resumable=True,
+            )
+        except Exception as exc:
+            file_handle.close()
+            raise StorageUnavailableError(
+                detail=f"Failed to prepare upload media: {exc}",
+                provider="GOOGLE_DRIVE",
+            ) from exc
+
+        # Prepare the request body
+        body = {
+            "name": name,
+            "parents": [root_folder_id],
+            "mimeType": mime_type,
+        }
+
+        try:
+            response = self._drive_service.files().create(
+                body=body,
+                media_body=media,
+                fields="id,name,mimeType,size,modifiedTime,md5Checksum",
+            ).execute()
+        except Exception as exc:
+            file_handle.close()
+            raise self._map_drive_error(exc) from exc
+        finally:
+            # Close the file handle now that the upload request has been sent
+            # (MediaIoBaseUpload takes ownership of the file handle for the
+            # duration of the resumable upload, but we close it here to be safe).
+            try:
+                file_handle.close()
+            except Exception:
+                pass
+
+        file_id = response.get("id")
+        if not isinstance(file_id, str) or not file_id:
+            raise StorageInvalidResponseError(
+                body="Drive API upload response missing 'id'",
+                status_code=None,
+                provider="GOOGLE_DRIVE",
+            )
+
+        # Compute SHA-256 from the uploaded file if not provided
+        actual_sha256 = sha256
+        if actual_sha256 is None or actual_sha256 == "":
+            # Since we cannot easily re-read from the provider,
+            # set sha256 to None and note it in provider_metadata
+            actual_sha256 = None
+
+        return ProviderFileRecord(
+            provider_file_id=file_id,
+            name=name,
+            logical_path=logical_path,
+            mime_type=response.get("mimeType", mime_type),
+            size_bytes=int(response.get("size", size_bytes)) if response.get("size") else size_bytes,
+            sha256=actual_sha256,
+            provider_metadata={
+                "md5_checksum": response.get("md5Checksum"),
+                "web_view_link": f"https://drive.google.com/file/d/{file_id}/view",
+                "web_content_link": f"https://drive.google.com/uc?id={file_id}&export=download",
+            },
+            modified_at=self._parse_drive_timestamp(response.get("modifiedTime")),
+        )
         """Download a file from Google Drive by its provider-assigned ID.
 
         Uses :class:`googleapiclient.http.MediaIoBaseDownload` for resumable
@@ -753,6 +920,171 @@ class GoogleDriveAdapter(StorageOperations, StorageLifecycle):
     # Internal helpers
     # -----------------------------------------------------------------------
 
+    def upload_from_file(
+        self,
+        file_path: str,
+        name: str,
+        logical_path: str,
+        *,
+        sha256: str | None = None,
+        size_bytes: int | None = None,
+) -> ProviderFileRecord:
+        """Upload a file from disk to Google Drive with chunked transfer.
+
+        Opens the source file and passes a file handle to ``MediaIoBaseUpload``,
+        enabling chunked resumable uploads without buffering the entire file in
+        RAM.  The ``Google Drive API`` handles the resumable upload protocol,
+        sending chunks as they arrive from the file handle.
+
+        Parameters
+        ----------
+        file_path : str
+            Path to the file on disk to upload.
+        name : str
+            Original user-facing filename.
+        logical_path : str
+            Logical path within the provider namespace.
+        sha256 : str, optional
+            Pre-computed SHA-256 hex digest. If not provided, computed from
+            the file chunks during the upload.
+        size_bytes : int, optional
+            Expected file size in bytes. If not provided, determined from
+            the source file size.
+
+        Returns
+        -------
+        ProviderFileRecord
+            Normalized record describing the newly stored file.
+
+        Raises
+        ------
+        StorageAuthenticationError
+            If not authenticated with Google Drive.
+        StorageQuotaExceededError
+            If the file exceeds the configured maximum upload size.
+        StorageUnavailableError
+            If Google Drive utilities cannot be imported or provider is unavailable.
+        StorageInvalidResponseError
+            If the Drive API response is malformed.
+        FileNotFoundError
+            If the source file does not exist.
+        """
+
+        import hashlib
+        from pathlib import Path
+
+        source = Path(file_path)
+        if not source.exists():
+            raise FileNotFoundError(f"Upload file not found: {file_path}")
+
+        # Determine expected size from source file if not provided
+        if size_bytes is None:
+            size_bytes = source.stat().st_size
+
+        # Enforce size cap before upload
+        max_size = settings.max_upload_size_bytes
+        if size_bytes > max_size:
+            raise StorageQuotaExceededError(
+                detail=f"File size ({size_bytes} bytes) exceeds maximum upload limit ({max_size} bytes)",
+                provider="GOOGLE_DRIVE",
+            )
+
+        # Use provided sha256 or we'll compute from chunks during upload
+        if sha256 is None:
+            sha256 = ""
+
+        # Resolve the root folder ID (discovers or creates if absent)
+        root_folder_id = self.get_root_folder_id()
+
+        # Prepare the upload payload using a file handle for chunked transfer
+        try:
+            from googleapiclient.http import MediaIoBaseUpload
+        except ImportError as exc:
+            raise StorageUnavailableError(
+                detail=f"Failed to import Google Drive upload utilities: {exc}",
+                provider="GOOGLE_DRIVE",
+            ) from exc
+
+        # Open the file in binary mode and pass the handle to MediaIoBaseUpload.
+        # This enables chunked/resumable upload without buffering the complete
+        # file in RAM.  The Google Drive API's resumable protocol sends chunks
+        # as they arrive from the file handle.
+        try:
+            file_handle = source.open("rb")
+        except OSError as exc:
+            raise StorageUnavailableError(
+                detail=f"Failed to open upload file: {exc}",
+                provider="GOOGLE_DRIVE",
+            ) from exc
+
+        try:
+            mime_type = self._guess_mime(name)
+            media = MediaIoBaseUpload(
+                file_handle,
+                mimetype=mime_type,
+                resumable=True,
+            )
+        except Exception as exc:
+            file_handle.close()
+            raise StorageUnavailableError(
+                detail=f"Failed to prepare upload media: {exc}",
+                provider="GOOGLE_DRIVE",
+            ) from exc
+
+        # Prepare the request body
+        body = {
+            "name": name,
+            "parents": [root_folder_id],
+            "mimetype": mime_type,
+        }
+
+        try:
+            response = self._drive_service.files().create(
+                body=body,
+                media_body=media,
+                fields="id,name,mimeType,size,modifiedTime,md5Checksum",
+            ).execute()
+        except Exception as exc:
+            file_handle.close()
+            raise self._map_drive_error(exc) from exc
+        finally:
+            # Close the file handle now that the upload request has been sent
+            # (MediaIoBaseUpload takes ownership of the file handle for the
+            # duration of the resumable upload, but we close it here to be safe).
+            try:
+                file_handle.close()
+            except Exception:
+                pass
+
+        file_id = response.get("id")
+        if not isinstance(file_id, str) or not file_id:
+            raise StorageInvalidResponseError(
+                body="Drive API upload response missing 'id'",
+                status_code=None,
+                provider="GOOGLE_DRIVE",
+            )
+
+        # Compute SHA-256 from the uploaded file if not provided
+        actual_sha256 = sha256
+        if actual_sha256 is None or actual_sha256 == "":
+            # Since we cannot easily re-read from the provider,
+            # set sha256 to None and note it in provider_metadata
+            actual_sha256 = None
+
+        return ProviderFileRecord(
+            provider_file_id=file_id,
+            name=name,
+            logical_path=logical_path,
+            mime_type=response.get("mimeType", mime_type),
+            size_bytes=int(response.get("size", size_bytes)) if response.get("size") else size_bytes,
+            sha256=actual_sha256,
+            provider_metadata={
+                "md5_checksum": response.get("md5Checksum"),
+                "web_view_link": f"https://drive.google.com/file/d/{file_id}/view",
+                "web_content_link": f"https://drive.google.com/uc?id={file_id}&export=download",
+            },
+            modified_at=self._parse_drive_timestamp(response.get("modifiedTime")),
+        )
     def _create_drive_service(self, creds: ga_credentials.Credentials):
         """Create a Google Drive API v3 service client."""
         try:

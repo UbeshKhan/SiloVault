@@ -2,7 +2,7 @@
 
 > A privacy-focused, AI-powered unified cloud storage management platform.
 
-**Current development status (26 November 2026):** M0, M1, M2, M3.1 and the M3.2 implementation checkpoint are complete, and the HVSA H1.5 storage-account foundation — including H1.5.4 account-scoped file operations — is implemented. M4.0 AI architecture planning is complete; M4.1 (AI database/API foundation) and M4.4 (AI worker lease heartbeat, expired-lease recovery, processor registration, lifespan integration) are implemented and tested. The AI model-runtime track (AI-M5.x, which uses its own numbering — see [docs/ROADMAP.md](docs/ROADMAP.md)) has a Florence-2 vision runtime foundation and an OCR adapter foundation. Neither produces AI task output in a default installation: they require optional packages and model weights, and OCR is not wired into task processing at all. The latest full automated test run reported **1792 passed, 3 skipped, 0 failed, 1 warning**, with the preserved duplicate module `tests/test_m52_vision_runtime_new.py` excluded. This is a development verification snapshot, not a production-readiness claim, and no cloud provider has been verified live.
+**Current development status (27 November 2026):** M0, M1, M2, M3.1 and the M3.2 implementation checkpoint are complete, and the HVSA H1.5 storage-account foundation — including H1.5.4 account-scoped file operations — is implemented. M4.0 AI architecture planning is complete; M4.1 (AI database/API foundation) and M4.4 (AI worker lease heartbeat, expired-lease recovery, processor registration, lifespan integration) are implemented and tested. The AI model-runtime track (AI-M5.x, which uses its own numbering — see [docs/ROADMAP.md](docs/ROADMAP.md)) has a Florence-2 vision runtime foundation and an OCR adapter foundation. Neither produces AI task output in a default installation: they require optional packages and model weights, and OCR is not wired into task processing at all. The latest full automated test run (27 November 2026) reported **1923 passed, 5 skipped, 0 failed, 7 warnings**, with the preserved duplicate module `tests/test_m52_vision_runtime_new.py` excluded. Account deletion is now protected by database-enforced `ON DELETE RESTRICT` references, LOCAL accounts support deactivation for root changes, and planned providers answer a controlled `400` on every route. This is a development verification snapshot, not a production-readiness claim, and no cloud provider has been verified live.
 
 
 ## What SiloVault is
@@ -58,12 +58,12 @@ SiloVault/
 │   ├── services/        # Application services, including deletion recovery
 │   ├── storage/         # Storage interface, registry, LOCAL and Google Drive adapters
 │   └── ai/              # AI foundation; full processing pipeline is in progress
-├── frontend/            # PWA shell
-│   ├── index.html       # Main HTML with 6 views
-│   ├── css/style.css    # Styling
-│   ├── js/              # ES modules (app, api, dashboard, files, uploads, activity, settings)
-│   ├── manifest.json    # PWA manifest
-│   └── service-worker.js # Offline shell caching
+├── frontend_next/       # Next.js app (active frontend; legacy PWA `frontend/` retired,
+│   │                    # work preserved in siloT4_temp/FRONTEND_V01/legacy_frontend_backup/)
+│   ├── app/             # App-router pages (dashboard `/`, file explorer `/explorer`)
+│   ├── components/      # UI components (silovault/, ui/)
+│   ├── lib/             # Typed API client, dashboard/explorer contexts, data transforms
+│   └── next.config.mjs  # Same-origin `/api/v1` rewrite to the FastAPI backend
 ├── docs/                # Project documentation
 ├── tests/               # Pytest suite
 ├── data/                # Local data directory (gitignored)
@@ -109,17 +109,20 @@ Python virtual environment when installing dependencies and running commands.
 **Backend:**
 ```bash
 pip install -r requirements.txt
-uvicorn backend.main:app --reload
+uvicorn backend.main:app --reload --host 127.0.0.1
 # Health check: http://127.0.0.1:8000/api/v1/health
 # API docs: http://127.0.0.1:8000/docs
 ```
 
-**Frontend (PWA):**
-```bash
-npx serve frontend -l 3000
-# or: python -m http.server 3000 -d frontend
-# Open http://localhost:3000
+**Frontend (Next.js, `frontend_next/`):**
+```powershell
+cd frontend_next
+npx next dev -H 127.0.0.1 -p 3000
+# /api/v1 requests are rewritten server-side to the backend on 127.0.0.1:8000
+# Open http://127.0.0.1:3000
 ```
+
+Or run both servers at once with `start.bat` / `start-local.bat` from the repository root.
 
 **Testing:**
 ```powershell
@@ -128,7 +131,7 @@ pytest -o addopts='' -q --ignore=tests/test_m52_vision_runtime_new.py
 
 `tests/test_m52_vision_runtime_new.py` is a preserved duplicate of `tests/test_m53_florence2_inference.py`; it is kept on disk but excluded from the run, and `test_m53_florence2_inference.py` is the canonical module.
 
-**Latest verified test snapshot (26 November 2026):** 1792 passed, 3 skipped, 0 failed, 1 warning in 157.86 seconds with that module excluded. The warning is the Starlette deprecation for `HTTP_422_UNPROCESSABLE_ENTITY` (replacement: `HTTP_422_UNPROCESSABLE_CONTENT`). Test counts change as the project evolves; rerun the suite to obtain the current result.
+**Latest verified test snapshot (27 November 2026):** 1923 passed, 5 skipped, 0 failed, 7 warnings in 86.05 seconds with that module excluded. The warnings are one Starlette deprecation for `HTTP_422_UNPROCESSABLE_ENTITY` (replacement: `HTTP_422_UNPROCESSABLE_CONTENT`) plus SQLAlchemy reflection notices for the expression-based credentials-reference index. Test counts change as the project evolves; rerun the suite to obtain the current result.
 
 ## Database migrations (Alembic)
 

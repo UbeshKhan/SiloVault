@@ -10,11 +10,11 @@ import threading
 import queue
 from datetime import datetime, timezone, timedelta
 from urllib.parse import quote
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Body, Depends, HTTPException, Query
 from fastapi.responses import Response
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, tuple_, update
 from sqlalchemy.orm import Session, sessionmaker
 
 from backend.config import settings
@@ -26,6 +26,11 @@ from backend.api.v1.endpoints.account_adapter_http import (
     resolve_adapter_or_http,
 )
 from backend.schemas import FileListResponse, FileMetadata, MoveRequest, RenameRequest
+from backend.services.file_cursor import (
+    InvalidCursor,
+    decode_cursor,
+    encode_cursor,
+)
 from backend.services.activity import (
     ACTION_DELETE,
     ACTION_DOWNLOAD,
@@ -56,6 +61,20 @@ async def list_files(
     sync_state: Optional[str] = Query(None, description="Filter by sync state"),
     limit: int = Query(50, ge=1, le=100, description="Maximum number of items to return"),
     offset: int = Query(0, ge=0, description="Number of items to skip"),
+    pagination: Literal["offset", "cursor"] = Query(
+        "offset",
+        description=(
+            "Pagination mode. 'offset' (default) uses limit/offset; "
+            "'cursor' uses the opaque next_cursor from a previous response."
+        ),
+    ),
+    cursor: Optional[str] = Query(
+        None,
+        description=(
+            "Opaque cursor for the next page. Only valid together with "
+            "pagination=cursor, and not with a non-zero offset."
+        ),
+    ),
     db: Session = Depends(get_db),
 ) -> FileListResponse:
     """List indexed files with pagination and optional filters.
@@ -63,6 +82,22 @@ async def list_files(
     Returns a paginated list of file metadata records. Supports filtering by
     provider, category, and sync_state. Results are ordered by created_at DESC
     with a stable secondary sort by id.
+
+    Two pagination modes exist:
+
+    * **offset (default)** - ``limit``/``offset`` exactly as before. Deep
+      offsets still cost time proportional to the offset.
+    * **cursor (opt-in)** - request ``pagination=cursor``. Omit ``cursor`` for
+      the first page; thereafter pass the ``next_cursor`` value from the
+      previous response. The next page is the rows after that position in the
+      ``(created_at, id)`` ordering, so the cost does not grow with depth.
+      ``next_cursor`` is ``None`` when the last page has been reached.
+
+    Cursor mode answers *next pages only*; walking backwards is not part of
+    T5.1b. A cursor is bound to the filters it was produced under and is
+    rejected with HTTP 422 if reused with different ones. Passing ``cursor``
+    without ``pagination=cursor`` is also rejected rather than silently
+    changing pagination mode.
     """
     # Build the base query
     stmt = select(UnifiedFileRecord)
@@ -85,11 +120,68 @@ async def list_files(
         UnifiedFileRecord.id.desc(),
     )
 
-    # Apply pagination
-    stmt = stmt.limit(limit).offset(offset)
+    if cursor is not None and pagination != "cursor":
+        # Cursor mode is explicit.  Silently switching modes on a stray
+        # parameter would violate "existing clients are not changed".
+        raise HTTPException(
+            status_code=422,
+            detail=("'cursor' requires pagination=cursor."),
+        )
 
-    # Execute queries
-    items = db.execute(stmt).scalars().all()
+    next_cursor: Optional[str] = None
+
+    if pagination == "cursor":
+        # --- Keyset ("search after") mode: explicitly requested, opt-in. ---
+        if offset:
+            raise HTTPException(
+                status_code=422,
+                detail="'cursor' cannot be combined with a non-zero 'offset'.",
+            )
+        position = None
+        if cursor is not None:
+            try:
+                position = decode_cursor(
+                    cursor,
+                    provider=provider,
+                    category=category,
+                    sync_state=sync_state,
+                )
+            except InvalidCursor as exc:
+                raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+        # Row-value comparison. SQLite serves this from
+        # ix_unified_file_records_created_at_id with a SEARCH/ordered walk;
+        # the OR-expanded equivalent degrades to a scan (T4.7, 7.5 ms vs
+        # 0.2 ms) and must not be used.
+        #
+        # The predicate is safe because created_at is NOT NULL and stored as a
+        # fixed-width UTC text value ("YYYY-MM-DD HH:MM:SS.ffffff"), so text
+        # comparison is chronological comparison, and id is a non-null primary
+        # key, making (created_at, id) a total order.
+        if position is not None:
+            stmt = stmt.where(
+                tuple_(UnifiedFileRecord.created_at, UnifiedFileRecord.id)
+                < (position.created_at, position.file_id)
+            )
+        # One extra row tells us whether a further page exists, without a count.
+        page = list(db.execute(stmt.limit(limit + 1)).scalars().all())
+        has_more = len(page) > limit
+        items = page[:limit]
+        if has_more and items:
+            last = items[-1]
+            next_cursor = encode_cursor(
+                last.created_at,
+                last.id,
+                provider=provider,
+                category=category,
+                sync_state=sync_state,
+            )
+    else:
+        # --- Offset mode (default, unchanged). ---
+        stmt = stmt.limit(limit).offset(offset)
+        items = list(db.execute(stmt).scalars().all())
+
+    # The total is computed in both modes so the response shape is identical.
     total = db.execute(count_stmt).scalar_one()
 
     # Convert to response schema
@@ -98,6 +190,7 @@ async def list_files(
         total=total,
         limit=limit,
         offset=offset,
+        next_cursor=next_cursor,
     )
 
 
@@ -609,7 +702,7 @@ async def delete_file(file_id: str, db: Session = Depends(get_db)):
             file_name=deleted_file_name,
             provider=deleted_provider,
             file_id=None,
-            details={"storage_filename": provider_file_id},
+            details={},
         )
     except Exception:
         db.rollback()
@@ -738,7 +831,6 @@ async def rename_file(
             file_id=record.id,
             details={
                 "new_name": new_name,
-                "provider_file_id": record.provider_file_id,
             },
         )
     except Exception:
@@ -869,7 +961,6 @@ async def move_file(
             details={
                 "old_logical_path": old_path,
                 "new_logical_path": new_path,
-                "provider_file_id": record.provider_file_id,
             },
         )
     except Exception:

@@ -77,10 +77,14 @@ def upload_env(tmp_path, monkeypatch):
         engine.dispose()
 
 
-def _upload_file(client, filename: str, content: bytes):
-    """Helper to upload a file via the API."""
+def _upload_file(client, filename: str, content: bytes, **params):
+    """Helper to upload a file via the API.
+
+    Extra ``params`` are appended as query string parameters (e.g.
+    ``provider``, ``account_id`` or ``on_conflict``).
+    """
     files = {"file": (filename, content, "application/octet-stream")}
-    return client.post("/api/v1/uploads", files=files)
+    return client.post("/api/v1/uploads", files=files, params=params or None)
 
 
 def test_successful_upload_and_metadata_registration(upload_env):
@@ -142,17 +146,24 @@ def test_correct_sha256_and_file_size(upload_env):
 
 
 def test_unique_storage_filenames(upload_env):
-    """Each upload must get a unique storage filename, even with same original name."""
+    """Each explicitly requested copy must get a unique storage filename.
+
+    Content-level duplicate detection (Phase 4.1) rejects a re-upload of
+    identical content by default (HTTP 409), so this storage-layer property
+    is exercised with ``on_conflict=new_copy``, which explicitly stores
+    additional copies.
+    """
     env = upload_env
     client = env["client"]
     uploads_dir = env["uploads_dir"]
 
     content = b"same content"
 
-    # Upload the same filename multiple times
+    # First copy: default policy.
     response1 = _upload_file(client, "report.pdf", content)
-    response2 = _upload_file(client, "report.pdf", content)
-    response3 = _upload_file(client, "report.pdf", content)
+    # Additional copies: explicitly requested via on_conflict=new_copy.
+    response2 = _upload_file(client, "report.pdf", content, on_conflict="new_copy")
+    response3 = _upload_file(client, "report.pdf", content, on_conflict="new_copy")
 
     assert response1.status_code == 200
     assert response2.status_code == 200

@@ -1,0 +1,148 @@
+@import 'tailwindcss';
+@import 'tw-animate-css';
+@import 'shadcn/tailwind.css';
+
+@theme inline {
+  --font-sans: var(--font-jakarta), ui-sans-serif, system-ui, sans-serif;
+  --font-serif: var(--font-instrument), ui-serif, Georgia, serif;
+
+  --color-ink: var(--foreground);
+  --color-ink-muted: var(--muted-foreground);
+  --color-ink-faint: var(--ink-faint);
+  --color-violet: var(--primary);
+  --color-violet-deep: var(--primary-strong);
+  --color-violet-soft: var(--primary-soft);
+  --color-sky-deep: #4c8fd6;
+  --color-sky-soft: #e3f0fd;
+
+  --color-background: var(--background);
+  --color-foreground: var(--foreground);
+  --color-border: var(--border);
+  --color-ring: var(--ring);
+  --color-primary: var(--primary);
+  --color-primary-foreground: var(--primary-foreground);
+  --color-secondary: var(--secondary);
+  --color-secondary-foreground: var(--secondary-foreground);
+  --color-muted: var(--muted);
+  --color-muted-foreground: var(--muted-foreground);
+  --color-accent: var(--accent);
+  --color-accent-foreground: var(--accent-foreground);
+  --color-destructive: var(--destructive);
+  --color-input: var(--input);
+  --color-card: var(--card);
+  --color-card-foreground: var(--card-foreground);
+  --color-popover: var(--popover);
+  --color-popover-foreground: var(--popover-foreground);
+  --radius-sm: calc(var(--radius) * 0.6);
+  --radius-md: calc(var(--radius) * 0.8);
+  --radius-lg: var(--radius);
+  --radius-xl: calc(var(--radius) * 1.4);
+}
+
+:root {
+  color-scheme: light;
+  --background: #f3f1fd; --foreground: #292943;
+  --card: rgba(255,255,255,.78); --card-foreground: #292943;
+  --popover: #fff; --popover-foreground: #292943;
+  --primary: #796be0; --primary-strong: #5f52c9; --primary-soft: #ebe7fd; --primary-foreground: #fff;
+  --secondary: #ebe7fd; --secondary-foreground: #292943; --muted: #ececf5; --muted-foreground: #777894; --ink-faint: #9a9bb3;
+  --accent: #ebe7fd; --accent-foreground: #292943; --destructive: #dc6683;
+  --border: rgba(112,102,180,.16); --input: rgba(112,102,180,.2); --ring: #a89fef;
+  --surface: rgba(255,255,255,.62); --surface-strong: rgba(255,255,255,.82); --surface-hover: rgba(255,255,255,.72); --frame: rgba(255,255,255,.28);
+  --ambient-a: rgba(196,184,250,.72); --ambient-b: rgba(176,213,250,.72); --ambient-c: rgba(214,200,250,.62); --ambient-d: rgba(190,225,252,.62); --radius: 1rem;
+}
+:root[data-theme="dark"] { color-scheme: dark; --background:#11121b; --foreground:#ecebfa; --card:rgba(30,31,47,.84); --card-foreground:#ecebfa; --popover:#24253a; --popover-foreground:#ecebfa; --primary:#a69af7; --primary-strong:#c0b7ff; --primary-soft:rgba(137,122,225,.19); --primary-foreground:#171526; --secondary:#29283e; --secondary-foreground:#e8e5ff; --muted:#252638; --muted-foreground:#aaa9c4; --ink-faint:#85849f; --accent:#302d4b; --accent-foreground:#f0edff; --destructive:#ef829b; --border:rgba(173,160,255,.15); --input:rgba(173,160,255,.2); --ring:#9587ed; --surface:rgba(35,36,55,.72); --surface-strong:rgba(39,40,61,.92); --surface-hover:rgba(65,62,94,.62); --frame:rgba(20,21,33,.72); --ambient-a:rgba(89,70,158,.24); --ambient-b:rgba(47,89,139,.22); --ambient-c:rgba(88,60,131,.2); --ambient-d:rgba(38,89,112,.18); }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]):not([data-theme="dark"]) { color-scheme:dark; --background:#11121b; --foreground:#ecebfa; --card:rgba(30,31,47,.84); --card-foreground:#ecebfa; --popover:#24253a; --popover-foreground:#ecebfa; --primary:#a69af7; --primary-strong:#c0b7ff; --primary-soft:rgba(137,122,225,.19); --primary-foreground:#171526; --secondary:#29283e; --secondary-foreground:#e8e5ff; --muted:#252638; --muted-foreground:#aaa9c4; --ink-faint:#85849f; --accent:#302d4b; --accent-foreground:#f0edff; --destructive:#ef829b; --border:rgba(173,160,255,.15); --input:rgba(173,160,255,.2); --ring:#9587ed; --surface:rgba(35,36,55,.72); --surface-strong:rgba(39,40,61,.92); --surface-hover:rgba(65,62,94,.62); --frame:rgba(20,21,33,.72); --ambient-a:rgba(89,70,158,.24); --ambient-b:rgba(47,89,139,.22); --ambient-c:rgba(88,60,131,.2); --ambient-d:rgba(38,89,112,.18); } }
+
+@layer base {
+  * {
+    @apply border-border;
+  }
+  html {
+    -webkit-font-smoothing: antialiased;
+  }
+  body {
+    @apply font-sans text-ink;
+    min-height: 100dvh;
+    background-color: var(--background);
+    background-image:
+      radial-gradient(900px 620px at 8% 6%, var(--ambient-a), transparent 62%),
+      radial-gradient(820px 600px at 96% 4%, var(--ambient-b), transparent 60%),
+      radial-gradient(900px 700px at 80% 100%, var(--ambient-c), transparent 62%),
+      radial-gradient(760px 560px at 0% 100%, var(--ambient-d), transparent 60%),
+      linear-gradient(160deg, var(--background) 0%, color-mix(in srgb, var(--background), #59628c 8%) 55%, var(--background) 100%);
+    background-attachment: fixed;
+  }
+  ::selection {
+    background: rgba(123, 111, 224, 0.25);
+  }
+}
+
+@utility glass { background: linear-gradient(145deg,var(--surface-strong),var(--surface)); backdrop-filter:blur(22px) saturate(150%); -webkit-backdrop-filter:blur(22px) saturate(150%); border:1px solid var(--border); box-shadow:inset 0 1px 0 rgba(255,255,255,.08),0 18px 44px -22px rgba(0,0,0,.28); }
+@utility glass-thin { background:var(--surface); backdrop-filter:blur(14px) saturate(145%); -webkit-backdrop-filter:blur(14px) saturate(145%); border:1px solid var(--border); box-shadow:inset 0 1px 0 rgba(255,255,255,.06),0 8px 22px -14px rgba(0,0,0,.24); }
+
+@utility scroll-soft {
+  scrollbar-width: thin;
+  scrollbar-color: rgba(123, 111, 224, 0.28) transparent;
+}
+
+@keyframes rise {
+  from {
+    opacity: 0;
+    transform: translateY(14px) scale(0.985);
+  }
+}
+
+@keyframes ring-seg {
+  from {
+    stroke-dasharray: 0 100;
+  }
+}
+
+@keyframes bar-grow {
+  from {
+    transform: scaleX(0);
+  }
+}
+
+@keyframes drift {
+  0%,
+  100% {
+    transform: translateY(0);
+  }
+  50% {
+    transform: translateY(-4px);
+  }
+}
+
+.rise {
+  animation: rise 0.7s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: var(--d, 0ms);
+}
+
+.ring-seg {
+  animation: ring-seg 1.3s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: var(--d, 0ms);
+}
+
+.bar-grow {
+  transform-origin: left center;
+  animation: bar-grow 1.1s cubic-bezier(0.22, 1, 0.36, 1) both;
+  animation-delay: var(--d, 300ms);
+}
+
+.drift {
+  animation: drift 6s ease-in-out infinite;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .rise,
+  .ring-seg,
+  .bar-grow,
+  .drift {
+    animation: none;
+  }
+  * {
+    transition-duration: 0.01ms !important;
+  }
+}

@@ -11,7 +11,8 @@ from __future__ import annotations
 from fastapi import HTTPException
 from sqlalchemy.orm import Session
 
-from backend.storage.errors import StorageUnavailableError
+from backend.storage.adapter_factory import PLANNED_PROVIDER_IDS
+from backend.storage.errors import StorageUnavailableError, StorageUnsupportedError
 from backend.storage.file_account_resolution import (
     StorageAccountNotConnectedError,
     StorageAccountNotFoundError,
@@ -30,6 +31,14 @@ from backend.storage.interfaces import StorageOperations
 #: (logs and tracebacks only).
 STORAGE_UNAVAILABLE_DETAIL = "Storage provider is temporarily unavailable."
 
+#: Fixed public message for a provider this build has no adapter for.
+#:
+#: Planned providers (ONEDRIVE, DROPBOX, BOX, MEGA) are known limitations, not
+#: infrastructure failures: they must answer 400 on every route, including the
+#: legacy provider-level routes that resolve through the registry.  A *supported*
+#: provider that merely is not registered/reachable keeps answering 503.
+UNSUPPORTED_PROVIDER_DETAIL = "The storage provider is not supported by this build."
+
 
 def resolve_adapter_or_http(db: Session, record) -> StorageOperations:
     """Resolve a record's adapter, mapping account failures to HTTP errors.
@@ -40,6 +49,15 @@ def resolve_adapter_or_http(db: Session, record) -> StorageOperations:
     managed records resolve through exactly their own storage account and
     never fall back to the registry.
     """
+    provider = getattr(record, "provider", None)
+    if isinstance(provider, str) and provider in PLANNED_PROVIDER_IDS:
+        # Rejected before any account or registry lookup: a planned provider is
+        # a client-visible limitation (400), never "temporarily unavailable".
+        raise HTTPException(
+            status_code=400,
+            detail=UNSUPPORTED_PROVIDER_DETAIL,
+        )
+
     try:
         return resolve_file_adapter(db, record)
     except StorageAccountNotFoundError as exc:
@@ -56,6 +74,14 @@ def resolve_adapter_or_http(db: Session, record) -> StorageOperations:
         raise HTTPException(
             status_code=503,
             detail="The storage account for this file is not available.",
+        ) from exc
+    except StorageUnsupportedError as exc:
+        # A provider with no adapter implementation (a planned provider, or a
+        # record left behind before provider support was validated) is a
+        # client-visible limitation, not an internal failure.
+        raise HTTPException(
+            status_code=400,
+            detail="The storage provider for this storage account is not supported.",
         ) from exc
     except StorageUnavailableError as exc:
         raise HTTPException(

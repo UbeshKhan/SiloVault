@@ -127,3 +127,94 @@ desktop.ini
 .idea/
 .vscode/
 *.code-workspace
+
+
+# -----------------------------------------------------------------------------
+# SiloVault isolated test artifacts and local migration copies
+# -----------------------------------------------------------------------------
+/siloT4_temp/
+/siloT4_isolated_final/
+/recovery-test/
+/scratch/
+
+/frontend_next/
+/frontend_old/
+
+# -----------------------------------------------------------------------------
+# Next.js generated output (keep source and configuration)
+# -----------------------------------------------------------------------------
+/frontend/.next/
+/frontend/build/
+/frontend/cache/
+/frontend/dev/
+/frontend/diagnostics/
+/frontend/server/
+/frontend/static/
+/frontend/node_modules/
+
+/frontend/BUILD_ID
+/frontend/*manifest*.json
+/frontend/trace*
+/frontend/turbopack
+/frontend/tsconfig.tsbuildinfo
+/frontend/tsc-errors.txt
+/frontend/tsc_errors.txt
+/frontend/errors.txt
+/frontend/.devserver.log
+/frontend/scrolled.png
+/frontend/tablet.png
+
+# pnpm is the declared package manager
+/frontend/package-lock.json
+
+# Generated Next.js files
+/frontend/types/
+/frontend/export-marker.json
+/frontend/next-minimal-server.js.nft.json
+/frontend/next-server.js.nft.json
+/frontend/required-server-files.js
+/frontend/required-server-files.json
+
+# Local database artifact
+/silo_vault.db.20261127_160457
+
+# Local development and repair scripts
+/.build_frontend.ps1
+/.check_*.ps1
+/.clear_cache.ps1
+/.fix_frontend_dev.ps1
+/.install_pnpm.ps1
+/.kill_port3000.ps1
+/.pnpm_install.ps1
+/.restart_frontend.ps1
+/.start_backend.cmd.ps1
+/.start_backend.ps1
+/.start_dev*.ps1
+/.start_frontend.ps1
+/.test_backend.ps1
+/.test_frontend*.ps1
+
+# Temporary root-level Python experiments
+/add_*.py
+/append_test.py
+/apply_*.py
+/check_*.py
+/debug_*.py
+/execution_original.py
+/fix_*.py
+/inspect_tests.py
+/list_scratch.py
+/modify_*.py
+/repair_*.py
+/revert_*.py
+/run_t52_tests.py
+/run_tests.py
+/scratch_*.py
+/update_*.py
+/verify_prod*.py
+/verify_production.py
+
+# Temporary root-level test and output artifacts
+/test_upload_integration.py
+/prod_verify_final.txt
+/temp-file-list.txt

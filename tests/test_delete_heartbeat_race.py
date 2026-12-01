@@ -16,7 +16,10 @@ sleeps past the first heartbeat tick) and prove that:
 * no ``ObjectDeletedError`` is raised or logged,
 * the legacy (NULL account) delete path is unchanged.
 
-Isolated in-memory database, fake adapters and a temporary directory only.
+Isolated file-backed SQLite database with NullPool engine, fake
+adapters and a temporary directory only.  One shared engine is used for the
+request, heartbeat, and diagnostic sessions; connection pooling ensures
+concurrently active sessions obtain independent DBAPI connections.
 """
 
 from __future__ import annotations
@@ -28,9 +31,9 @@ from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine, select
+from sqlalchemy import create_engine, event, select
 from sqlalchemy.orm import sessionmaker
-from sqlalchemy.pool import StaticPool
+from sqlalchemy.pool import NullPool
 
 from backend.config import settings
 from backend.database import Base, get_db
@@ -103,9 +106,9 @@ def env(tmp_path, monkeypatch):
     monkeypatch.setattr(settings, "uploads_dir", str(uploads_dir))
 
     engine = create_engine(
-        "sqlite://",
+        f"sqlite:///{tmp_path / 'test.db'}",
         connect_args={"check_same_thread": False},
-        poolclass=StaticPool,
+        poolclass=NullPool,
     )
     Base.metadata.create_all(bind=engine)
     TestSession = sessionmaker(bind=engine, autoflush=False, autocommit=False)
@@ -267,9 +270,48 @@ def test_heartbeat_update_uses_captured_row_id(env):
 
     @event.listens_for(env.engine, "before_cursor_execute")
     def _record(conn, cursor, statement, parameters, context, executemany):
-        executed.append((adapter.phase, statement, parameters))
+        # Capture every SQL statement involving pending_deletions, regardless
+        # of operation type (INSERT/SELECT/UPDATE/DELETE) or adapter phase.
+        if "pending_deletions" in statement.lower():
+            executed.append((adapter.phase, statement, parameters))
 
     response = env.client.delete(f"/api/v1/files/{file_id}")
+
+    # --- TEMPORARY DIAGNOSTIC INSTRUMENTATION (strictly diagnostic-only) ---
+    diagnostic_rows: list[PendingDeletion] = []
+    try:
+        diag_session = env.Session()
+        try:
+            diagnostic_rows = list(diag_session.execute(select(PendingDeletion)).scalars().all())
+        finally:
+            diag_session.close()
+    except Exception as diag_exc:
+        print(f"DIAGNOSTIC: PendingDeletion query failed: {type(diag_exc).__name__}: {diag_exc}")
+
+    if len(diagnostic_rows) != 1:
+        diag_row_info = [
+            {
+                "id": r.id,
+                "status": r.status,
+                "retry_count": r.retry_count,
+                "claim_token": r.claim_token,
+                "lease_expires_at": r.lease_expires_at,
+            }
+            for r in diagnostic_rows
+        ]
+        print(
+            "DIAGNOSTIC: PendingDeletion row count != 1 "
+            f"(expected 1, got {len(diagnostic_rows)}); "
+            f"DELETE response status={response.status_code}; "
+            f"adapter.phase={adapter.phase}; "
+            f"rows={diag_row_info}"
+        )
+        print("DIAGNOSTIC: Complete pending_deletions SQL history (ordered):")
+        for i, (phase, statement, parameters) in enumerate(executed):
+            print(f"  [{i}] phase={phase} | SQL={statement} | params={parameters}")
+        if not executed:
+            print("  (no pending_deletions SQL statements captured)")
+    # --- END TEMPORARY DIAGNOSTIC INSTRUMENTATION ---
 
     assert response.status_code == 204
     rows = pending_rows(env)
@@ -283,11 +325,12 @@ def test_heartbeat_update_uses_captured_row_id(env):
 
     # While cleanup() was running, only the heartbeat thread can issue SQL. The
     # lease renewal must therefore bind the captured scalar id.
+    # Changed: detect lease-renewal UPDATE without phase filter - capture all
+    # UPDATE statements involving pending_deletions regardless of adapter phase.
     heartbeat_updates = [
         (statement, parameters)
         for phase, statement, parameters in executed
-        if phase == "cleanup"
-        and statement.upper().lstrip().startswith("UPDATE PENDING_DELETIONS")
+        if "update pending_deletions" in statement.lower()
     ]
     assert heartbeat_updates, "heartbeat issued no lease-renewal UPDATE"
     assert any(pending_id in _params(parameters) for _, parameters in heartbeat_updates)

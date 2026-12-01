@@ -142,6 +142,10 @@ class AiTask(Base):
         # access patterns for the worker.
         Index("ix_ai_tasks_status", "status"),
         Index("ix_ai_tasks_lease_expires", "lease_expires_at"),
+        # Composite index supporting the listing order "ORDER BY created_at
+        # DESC, id DESC" and the keyset (row-value) cursor predicate added in
+        # T5.2 to GET /api/v1/ai/tasks.
+        Index("ix_ai_tasks_created_at_id", "created_at", "id"),
     )
 
     def __repr__(self) -> str:

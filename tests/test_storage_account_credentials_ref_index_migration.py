@@ -29,7 +29,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 ALEMBIC_INI = REPO_ROOT / "alembic.ini"
 
 PREVIOUS_REVISION = "771ae2a40a8a"
-HEAD_REVISION = "b7c4e1a92f30"
+HEAD_REVISION = "88a88392b380"
 
 INDEX_NAME = "uq_storage_accounts_credentials_ref_trimmed"
 PROVIDER_INDEX_NAME = "ix_storage_accounts_provider_id"
@@ -313,7 +313,10 @@ def test_downgrade_removes_only_the_new_index(tmp_path):
         _insert_account(conn, "acc-a", "ref-a")
         _insert_account(conn, "acc-b", "ref-b")
 
-    _run_alembic_cmd(db_path, "downgrade", ["-1"])
+    # Downgrade to the explicit revision that first introduced the index's
+    # successor: "-1" would now only revert the newer account-reference
+    # migration and leave this index in place.
+    _run_alembic_cmd(db_path, "downgrade", [PREVIOUS_REVISION])
 
     with _db(db_path) as conn:
         assert _index_sql(conn, INDEX_NAME) is None
@@ -330,7 +333,7 @@ def test_downgrade_removes_only_the_new_index(tmp_path):
 def test_downgrade_allows_duplicates_again(tmp_path):
     db_path = tmp_path / "downgrade_duplicates.db"
     _upgrade(db_path)
-    _run_alembic_cmd(db_path, "downgrade", ["-1"])
+    _run_alembic_cmd(db_path, "downgrade", [PREVIOUS_REVISION])
 
     with _db(db_path) as conn:
         _insert_account(conn, "acc-1", "ref-a")
@@ -344,7 +347,7 @@ def test_downgrade_allows_duplicates_again(tmp_path):
 def test_reupgrade_recreates_index_and_enforcement(tmp_path):
     db_path = tmp_path / "reupgrade.db"
     _upgrade(db_path)
-    _run_alembic_cmd(db_path, "downgrade", ["-1"])
+    _run_alembic_cmd(db_path, "downgrade", [PREVIOUS_REVISION])
 
     with _db(db_path) as conn:
         _insert_account(conn, "acc-1", "ref-a")

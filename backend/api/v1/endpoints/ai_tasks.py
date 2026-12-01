@@ -15,10 +15,10 @@ Conventions followed:
 """
 
 from datetime import datetime, timezone
-from typing import Optional
+from typing import Literal, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, status
-from sqlalchemy import func, select, update
+from sqlalchemy import func, select, tuple_, update
 from sqlalchemy.orm import Session
 
 from backend.database import get_db
@@ -26,11 +26,20 @@ from backend.models.ai_task import AiTask
 from backend.models.unified_file import UnifiedFileRecord
 from backend.schemas import AiTaskCreateRequest, AiTaskListResponse, AiTaskResponse
 from backend.services.approval import ApprovalService, InvalidTaskStateError, TaskNotFoundError
+from backend.services.cursor_codec import (
+    InvalidCursor,
+    decode_cursor,
+    encode_cursor,
+)
 
 router = APIRouter(prefix="/ai/tasks", tags=["ai"])
 
 # Closed set of task types accepted in Stage 1. Extended by later stages.
 ALLOWED_TASK_TYPES = frozenset({"text_classification", "image_description"})
+
+# ``AiTask.id`` is ``String(45)`` (``task_<uuid4>``); anything longer cannot
+# be a real task id and is rejected before it reaches the query.
+_MAX_AI_TASK_ID_LEN = 45
 
 # States whose outcome is already final and must never be overwritten by a
 # cancellation. ``CANCELLED`` is deliberately excluded: cancelling an
@@ -162,15 +171,46 @@ async def list_ai_tasks(
     ),
     limit: int = Query(50, ge=1, le=100, description="Maximum number of items to return"),
     offset: int = Query(0, ge=0, description="Number of items to skip"),
+    pagination: Literal["offset", "cursor"] = Query(
+        "offset",
+        description=(
+            "Pagination mode. 'offset' (default) uses limit/offset; "
+            "'cursor' uses the opaque next_cursor from a previous response."
+        ),
+    ),
+    cursor: Optional[str] = Query(
+        None,
+        description=(
+            "Opaque cursor for the next page. Only valid together with "
+            "pagination=cursor, and not with a non-zero offset."
+        ),
+    ),
     db: Session = Depends(get_db),
 ) -> AiTaskListResponse:
     """List AI tasks with pagination and optional filters.
 
     Results are ordered by ``created_at DESC`` with a stable secondary sort
     by ``id DESC`` (same ordering convention as the file listing endpoint).
+
+    Two pagination modes exist:
+
+    * **offset (default)** - ``limit``/``offset`` exactly as before. Deep
+      offsets still cost time proportional to the offset.
+    * **cursor (opt-in)** - request ``pagination=cursor``. Omit ``cursor`` for
+      the first page; thereafter pass the ``next_cursor`` value from the
+      previous response. The next page is the rows before that position in the
+      ``(created_at, id)`` ordering, so the cost does not grow with depth.
+      ``next_cursor`` is ``None`` when the last page has been reached.
+
+    A cursor is bound to the filters it was produced under and is rejected with
+    HTTP 422 if reused with different ones. Passing ``cursor`` without
+    ``pagination=cursor`` is also rejected rather than silently changing the
+    pagination mode.
     """
     stmt = select(AiTask)
     count_stmt = select(func.count(AiTask.id))
+    # A fixed filter key set so the cursor's fingerprint is deterministic.
+    filters = {"file_id": file_id, "status": status_filter}
 
     if file_id:
         stmt = stmt.where(AiTask.file_id == file_id)
@@ -180,9 +220,63 @@ async def list_ai_tasks(
         count_stmt = count_stmt.where(AiTask.status == status_filter)
 
     stmt = stmt.order_by(AiTask.created_at.desc(), AiTask.id.desc())
-    stmt = stmt.limit(limit).offset(offset)
 
-    items = db.execute(stmt).scalars().all()
+    if cursor is not None and pagination != "cursor":
+        # A stray cursor must not silently switch an offset client into keyset
+        # mode; reject it instead of changing behaviour.
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+            detail="'cursor' requires pagination=cursor.",
+        )
+
+    next_cursor: Optional[str] = None
+
+    if pagination == "cursor":
+        # --- Keyset ("search after") mode: explicitly requested, opt-in. ---
+        if offset:
+            raise HTTPException(
+                status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                detail="'cursor' cannot be combined with a non-zero 'offset'.",
+            )
+        position = None
+        if cursor is not None:
+            try:
+                position = decode_cursor(
+                    cursor,
+                    filters=filters,
+                    id_max_len=_MAX_AI_TASK_ID_LEN,
+                    id_label="task id",
+                )
+            except InvalidCursor as exc:
+                raise HTTPException(
+                    status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
+                    detail=str(exc),
+                ) from exc
+
+        # Row-value comparison, served from ix_ai_tasks_created_at_id with a
+        # SEARCH/ordered walk.
+        if position is not None:
+            stmt = stmt.where(
+                tuple_(AiTask.created_at, AiTask.id)
+                < (position.key1, position.key2)
+            )
+        # One extra row tells us whether a further page exists, without a count.
+        page = list(db.execute(stmt.limit(limit + 1)).scalars().all())
+        has_more = len(page) > limit
+        items = page[:limit]
+        if has_more and items:
+            last = items[-1]
+            next_cursor = encode_cursor(
+                last.created_at,
+                last.id,
+                filters=filters,
+                id_max_len=_MAX_AI_TASK_ID_LEN,
+            )
+    else:
+        # --- Offset mode (default, unchanged). ---
+        stmt = stmt.limit(limit).offset(offset)
+        items = db.execute(stmt).scalars().all()
+
     total = db.execute(count_stmt).scalar_one()
 
     return AiTaskListResponse(
@@ -190,6 +284,7 @@ async def list_ai_tasks(
         total=total,
         limit=limit,
         offset=offset,
+        next_cursor=next_cursor,
     )
 
 

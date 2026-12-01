@@ -160,9 +160,11 @@ class RecoveryService:
                 except Exception as exc:
                     logger.error(
                         "RecoveryService: unexpected error processing pending deletion %s: %s",
-                        record.id,
+                        record_id,
                         exc,
                     )
+                    # Reset session state after error to prevent poisoning subsequent records.
+                    db.rollback()
             return success_count
 
         finally:

@@ -1399,3 +1399,195 @@ def test_null_lease_stale_cannot_mark_permanent_failure(recovery_db, fake_local_
     finally:
         db.close()
 
+
+
+# ---------------------------------------------------------------------------
+# Batch Database-Session Resilience Tests (B2)
+# ---------------------------------------------------------------------------
+
+def test_batch_all_successful_records_preserved(recovery_db, fake_local_adapter):
+    """All records in a batch are processed successfully when no errors occur.
+
+    This test verifies that the existing behavior is preserved: when all
+    records succeed, they are all finalized and removed from the queue.
+    """
+    Session = recovery_db["Session"]
+    service = recovery_db["service"]
+
+    # Seed three records with unique provider_file_ids.
+    pd_id_1 = _seed_pending(Session, quarantine_id="q-success-1", provider_file_id="file-1")
+    pd_id_2 = _seed_pending(Session, quarantine_id="q-success-2", provider_file_id="file-2")
+    pd_id_3 = _seed_pending(Session, quarantine_id="q-success-3", provider_file_id="file-3")
+
+    count = service.process_pending_deletions(batch_size=10)
+
+    # All three should be processed successfully.
+    assert count == 3
+
+    # Verify all records were finalized.
+    db = Session()
+    try:
+        assert db.get(PendingDeletion, pd_id_1) is None
+        assert db.get(PendingDeletion, pd_id_2) is None
+        assert db.get(PendingDeletion, pd_id_3) is None
+    finally:
+        db.close()
+
+
+def test_batch_session_resilient_after_failure(recovery_db, fake_local_adapter):
+    """The session remains usable after a database error during batch processing.
+
+    This test verifies that when _schedule_retry encounters a genuine database
+    constraint violation for one record, the db.rollback() in the except handler
+    prevents session poisoning, and the next record can still be processed.
+    """
+    Session = recovery_db["Session"]
+    service = recovery_db["service"]
+
+    # Seed two records.
+    pd_id_a = _seed_pending(Session, quarantine_id="q-resilience-fail-a", provider_file_id="file-ra")
+    pd_id_b = _seed_pending(Session, quarantine_id="q-resilience-ok-b", provider_file_id="file-rb")
+
+    # Cause adapter.cleanup() to raise for all records (triggers _schedule_retry path).
+    fake_local_adapter.cleanup_exc = StorageUnavailableError("Simulated transient failure", provider="LOCAL")
+
+    schedule_results = []
+    original_schedule_retry = service._schedule_retry
+
+    def _mock_schedule_retry(db, record, claim_token, claim_generation, error_msg, transient=True, retry_after=None):
+        if not schedule_results:
+            schedule_results.append("db_error")
+            # Genuine SQLite constraint violation: add duplicate with existing provider_file_id
+            duplicate = PendingDeletion(
+                provider="LOCAL",
+                provider_account_id=None,
+                provider_file_id="file-ra",  # Duplicates pd_id_a
+                quarantine_id="q-duplicate-violation",
+                file_name_snapshot="duplicate.txt",
+                status="PENDING",
+                retry_count=0,
+                operation_type="CLEANUP",
+            )
+            db.add(duplicate)
+            db.flush()  # Raises genuine SQLite IntegrityError without mock catch/rollback
+        schedule_results.append("success")
+        return original_schedule_retry(db, record, claim_token, claim_generation, error_msg, transient, retry_after)
+
+    service._schedule_retry = _mock_schedule_retry
+
+    count = service.process_pending_deletions(batch_size=10)
+
+    # Verify session is usable and record B was processed successfully.
+    db = Session()
+    try:
+        rec_b = db.get(PendingDeletion, pd_id_b)
+        assert rec_b is not None, "Record B should still exist in database"
+        assert rec_b.retry_count == 1, f"Record B retry_count should be 1, got {rec_b.retry_count}"
+        assert rec_b.status == "PENDING", f"Record B status should be PENDING, got {rec_b.status}"
+    finally:
+        db.close()
+
+
+def test_batch_no_unintended_rollback(recovery_db, fake_local_adapter):
+    """The db.rollback() after an error does not roll back successfully finalized records.
+
+    This test verifies that when one record's _schedule_retry fails with a
+    genuine database constraint violation, the db.rollback() resets the session
+    state but does not undo the committed finalization of a previously successful
+    record. A later record can still be processed.
+    """
+    Session = recovery_db["Session"]
+    service = recovery_db["service"]
+
+    from datetime import datetime, timedelta, timezone
+    now = datetime.now(timezone.utc)
+
+    # Seed three records with explicit created_at to guarantee processing order:
+    # A: succeeds and finalizes
+    # B: fails cleanup and triggers _schedule_retry with genuine DB constraint violation
+    # C: succeeds retry scheduling after session recovery
+    pd_id_a = _seed_pending(Session, quarantine_id="q-rollback-a", provider_file_id="file-ra")
+    db = Session()
+    try:
+        rec_a = db.get(PendingDeletion, pd_id_a)
+        rec_a.created_at = now - timedelta(seconds=3)
+        db.commit()
+    finally:
+        db.close()
+
+    pd_id_b = _seed_pending(Session, quarantine_id="q-rollback-b", provider_file_id="file-rb")
+    db = Session()
+    try:
+        rec_b = db.get(PendingDeletion, pd_id_b)
+        rec_b.created_at = now - timedelta(seconds=2)
+        db.commit()
+    finally:
+        db.close()
+
+    pd_id_c = _seed_pending(Session, quarantine_id="q-rollback-c", provider_file_id="file-rc")
+    db = Session()
+    try:
+        rec_c = db.get(PendingDeletion, pd_id_c)
+        rec_c.created_at = now - timedelta(seconds=1)
+        db.commit()
+    finally:
+        db.close()
+
+    # Use a custom adapter cleanup logic:
+    # Record A: succeeds (no cleanup_exc)
+    # Record B & C: raise StorageUnavailableError
+    class ControlledAdapter(FakeAdapter):
+        def cleanup(self, quarantine_id: str) -> None:
+            if quarantine_id == "q-rollback-a":
+                self.cleaned_ids.append(quarantine_id)
+                return
+            raise StorageUnavailableError("Transient error", provider="LOCAL")
+
+    controlled_adapter = ControlledAdapter()
+    replace("LOCAL", controlled_adapter, CAPABILITY_MAP["LOCAL"])
+
+    call_counter = {"value": 0}
+    original_schedule_retry = service._schedule_retry
+
+    def _mock_schedule_retry(db, record, claim_token, claim_generation, error_msg, transient=True, retry_after=None):
+        call_counter["value"] += 1
+        if call_counter["value"] == 1:
+            # Record B's retry scheduling: trigger genuine SQLite IntegrityError
+            duplicate = PendingDeletion(
+                provider="LOCAL",
+                provider_account_id=None,
+                provider_file_id="file-rb",  # Duplicates record B
+                quarantine_id="q-duplicate-violation",
+                file_name_snapshot="duplicate.txt",
+                status="PENDING",
+                retry_count=0,
+                operation_type="CLEANUP",
+            )
+            db.add(duplicate)
+            db.flush()
+        return original_schedule_retry(db, record, claim_token, claim_generation, error_msg, transient, retry_after)
+
+    service._schedule_retry = _mock_schedule_retry
+
+    count = service.process_pending_deletions(batch_size=10)
+
+    # Verify outcomes:
+    # 1. Record A was successfully finalized and committed (removed from DB).
+    # 2. Record B encountered DB error and was handled by rollback.
+    # 3. Record C was processed successfully after the rollback.
+    assert call_counter["value"] == 2, f"Expected 2 _schedule_retry calls, got {call_counter['value']}"
+
+    db = Session()
+    try:
+        assert db.get(PendingDeletion, pd_id_a) is None, "Record A should be finalized and deleted"
+
+        rec_b = db.get(PendingDeletion, pd_id_b)
+        assert rec_b is not None, "Record B should still exist"
+        assert rec_b.retry_count == 0, f"Record B retry_count should remain 0, got {rec_b.retry_count}"
+
+        rec_c = db.get(PendingDeletion, pd_id_c)
+        assert rec_c is not None, "Record C should still exist"
+        assert rec_c.retry_count == 1, f"Record C retry_count should be 1, got {rec_c.retry_count}"
+        assert rec_c.status == "PENDING", f"Record C status should be PENDING, got {rec_c.status}"
+    finally:
+        db.close()

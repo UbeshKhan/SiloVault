@@ -304,7 +304,7 @@ def test_list_tasks_empty(ai_env):
     response = client.get("/api/v1/ai/tasks")
     assert response.status_code == 200
     body = response.json()
-    assert body == {"items": [], "total": 0, "limit": 50, "offset": 0}
+    assert body == {"items": [], "total": 0, "limit": 50, "offset": 0, "next_cursor": None}
 
 
 def test_list_tasks_pagination_and_ordering(ai_env):

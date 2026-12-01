@@ -50,11 +50,19 @@ EXPECTED_ACTIVITY_COLUMNS = {
 EXPECTED_ACTIVITY_INDICES = {
     "ix_activity_records_action_type",
     "ix_activity_records_provider",
-    "ix_activity_records_timestamp",
+    "ix_activity_records_timestamp_id",
+}
+
+EXPECTED_AI_TASKS_INDICES = {
+    "ix_ai_tasks_status",
+    "ix_ai_tasks_lease_expires",
+    "ix_ai_tasks_file_id",
+    "ix_ai_tasks_created_at_id",
 }
 
 EXPECTED_INDICES = {
     "ix_name_path",
+    "ix_unified_file_records_created_at_id",
     "ix_provider_account",
     "ix_provider_checksum",
     "ix_unified_file_records_name",
@@ -164,7 +172,7 @@ def test_fresh_db_upgrades_to_head(temp_db):
             assert "pending_deletions" in tables
             assert "alembic_version" in tables
             rev = conn.execute(sa.text("SELECT version_num FROM alembic_version")).scalar()
-            assert rev == "b7c4e1a92f30"
+            assert rev == "88a88392b380"
     finally:
         engine.dispose()
 
@@ -196,6 +204,18 @@ def test_schema_matches_sqlalchemy_model_after_upgrade(temp_db):
             act_idx_names = {idx["name"] for idx in act_indexes}
             assert EXPECTED_ACTIVITY_INDICES.issubset(act_idx_names), (
                 f"Missing activity indexes: {EXPECTED_ACTIVITY_INDICES - act_idx_names}"
+            )
+
+            # The redundant single-column timestamp index must have been
+            # dropped and replaced by the composite (timestamp, id) index.
+            assert "ix_activity_records_timestamp" not in act_idx_names, (
+                "ix_activity_records_timestamp should have been dropped in T5.2"
+            )
+
+            ai_indexes = _index_info(conn, "ai_tasks")
+            ai_idx_names = {idx["name"] for idx in ai_indexes}
+            assert EXPECTED_AI_TASKS_INDICES.issubset(ai_idx_names), (
+                f"Missing ai_tasks indexes: {EXPECTED_AI_TASKS_INDICES - ai_idx_names}"
             )
 
             # Verify partial unique index exists.

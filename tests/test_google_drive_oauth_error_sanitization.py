@@ -244,3 +244,59 @@ def test_managed_flow_error_mapping_unchanged(monkeypatch):
     assert excinfo.value.status_code == 500
     assert excinfo.value.detail == "OAuth flow failed."
     _assert_no_markers(str(excinfo.value.detail))
+
+
+def test_status_endpoint_no_raw_exception_markers(client, monkeypatch, caplog):
+    """Unexpected status refresh failures must not leak sensitive markers.
+
+    The status endpoint must return a fixed safe message and must not log
+    the exception message, traceback, token, account reference, or private
+    path. Sensitive marker strings must never appear in either the response
+    or the captured logs.
+    """
+
+    class _FakeAdapter:
+        def refresh(self):
+            raise RuntimeError(LEAKY_DETAIL)
+
+    gd_endpoints._set_adapter(_FakeAdapter())
+    try:
+        with caplog.at_level("ERROR", logger="backend.api.v1.endpoints.google_drive"):
+            response = client.get("/api/v1/google-drive/status")
+    finally:
+        gd_endpoints._set_adapter(None)
+
+    assert response.status_code == 200
+    assert response.json()["connected"] is True
+    assert response.json()["status"] == "degraded"
+    assert response.json()["message"] == (
+        "Connection exists but token refresh failed. Please reconnect."
+    )
+    _assert_no_markers(response.text)
+
+    # No sensitive marker may appear in any captured log record.
+    log_text = "\n".join(
+        record.getMessage() + str(record.exc_info or "") for record in caplog.records
+    )
+    _assert_no_markers(log_text)
+
+
+def test_status_endpoint_generic_exception_safe_message(client, monkeypatch):
+    """Generic exceptions from status refresh must return a safe message."""
+
+    class _FakeAdapter:
+        def refresh(self):
+            raise RuntimeError("something unexpected happened")
+
+    gd_endpoints._set_adapter(_FakeAdapter())
+    try:
+        response = client.get("/api/v1/google-drive/status")
+    finally:
+        gd_endpoints._set_adapter(None)
+
+    assert response.status_code == 200
+    assert response.json()["connected"] is True
+    assert response.json()["status"] == "degraded"
+    assert response.json()["message"] == (
+        "Connection exists but token refresh failed. Please reconnect."
+    )

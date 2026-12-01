@@ -39,14 +39,14 @@ Write-Host "STEP 1: Start Backend in Terminal 1:" -ForegroundColor White
 Write-Host "  cd $repoRoot" -ForegroundColor Yellow
 Write-Host "  `$env:DATABASE_PATH='$tempDb'" -ForegroundColor Yellow
 Write-Host "  `$env:UPLOADS_DIR='$tempUploads'" -ForegroundColor Yellow
-Write-Host "  .\.venv\Scripts\python.exe -m uvicorn backend.main:app --reload" -ForegroundColor Yellow
+Write-Host "  .\.venv\Scripts\python.exe -m uvicorn backend.main:app --reload --host 127.0.0.1" -ForegroundColor Yellow
 Write-Host ""
 Write-Host "STEP 2: Start Frontend in Terminal 2:" -ForegroundColor White
-Write-Host "  cd $repoRoot" -ForegroundColor Yellow
-Write-Host "  npx serve frontend -l 3000" -ForegroundColor Yellow
+Write-Host "  cd ${repoRoot}\frontend_next" -ForegroundColor Yellow
+Write-Host "  npx next dev -H 127.0.0.1 -p 3000" -ForegroundColor Yellow
 Write-Host ""
 Write-Host "STEP 3: Open Browser:" -ForegroundColor White
-Write-Host "  http://localhost:3000" -ForegroundColor Yellow
+Write-Host "  http://127.0.0.1:3000" -ForegroundColor Yellow
 Write-Host ""
 Write-Host "==========================================" -ForegroundColor Green
 Write-Host "Ready for testing. When finished, Ctrl+C both servers." -ForegroundColor Green

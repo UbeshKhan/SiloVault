@@ -26,9 +26,26 @@ from __future__ import annotations
 
 from pathlib import Path
 
+from backend.storage.capabilities import CAPABILITY_MAP
 from backend.storage.errors import StorageUnsupportedError
 from backend.storage.google_drive import GoogleDriveAdapter
 from backend.storage.local import LocalAdapter
+
+#: Provider IDs this build can actually construct an adapter for.
+#:
+#: Planned providers (ONEDRIVE, DROPBOX, BOX, MEGA) exist in the capability
+#: map and in the registry abstraction but have no adapter implementation.
+#: Callers that validate user input (e.g. the storage-account API) must use
+#: this set so a planned provider is never presented as usable.
+SUPPORTED_PROVIDER_IDS = frozenset({"LOCAL", "GOOGLE_DRIVE"})
+
+#: Providers that appear in the capability map and product plan but have no
+#: adapter in this build.  They are *known* to be unimplemented, which makes
+#: them a client error (400) rather than an infrastructure failure (503) on
+#: every route - including the legacy provider-level routes that resolve
+#: through the registry.  Deriving the set from the capability map keeps it in
+#: step with the catalogue instead of duplicating a hand-written list.
+PLANNED_PROVIDER_IDS = frozenset(CAPABILITY_MAP) - SUPPORTED_PROVIDER_IDS
 
 
 # ---------------------------------------------------------------------------
@@ -76,15 +93,14 @@ class AdapterFactory:
         """
         provider_id = self._account.provider_id
 
+        if provider_id not in SUPPORTED_PROVIDER_IDS:
+            raise StorageUnsupportedError(
+                operation="adapter creation",
+                provider=provider_id,
+            )
         if provider_id == "LOCAL":
             return self._create_local_adapter()
-        if provider_id == "GOOGLE_DRIVE":
-            return self._create_google_drive_adapter()
-
-        raise StorageUnsupportedError(
-            operation="adapter creation",
-            provider=provider_id,
-        )
+        return self._create_google_drive_adapter()
 
     # --------------------------------------------------------------
     # LOCAL adapter creation

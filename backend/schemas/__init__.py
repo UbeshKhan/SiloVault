@@ -37,12 +37,25 @@ class FileMetadata(BaseModel):
 
 
 class FileListResponse(BaseModel):
-    """Paginated file list response."""
+    """Paginated file list response.
+
+    ``limit``, ``offset``, ``total`` and ``items`` keep their existing meaning
+    for offset pagination.  ``next_cursor`` is populated **only** when the
+    request used ``cursor`` mode and another page exists; in offset mode it is
+    always ``None``, so existing clients see the field but no behaviour change.
+    """
 
     items: List[FileMetadata]
     total: int
     limit: int
     offset: int
+    next_cursor: Optional[str] = Field(
+        None,
+        description=(
+            "Opaque cursor for the next page (cursor mode only). "
+            "Null when using offset pagination or when there are no more rows."
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -107,12 +120,24 @@ class AiTaskResponse(BaseModel):
 
 
 class AiTaskListResponse(BaseModel):
-    """Paginated AI task list response."""
+    """Paginated AI task list response.
+
+    ``next_cursor`` is populated **only** when the request used cursor mode
+    and another page exists; in offset mode it is always ``None``, so existing
+    clients see the field but no behaviour change.
+    """
 
     items: List[AiTaskResponse]
     total: int
     limit: int
     offset: int
+    next_cursor: Optional[str] = Field(
+        None,
+        description=(
+            "Opaque cursor for the next page (cursor mode only). "
+            "Null when using offset pagination or when there are no more rows."
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -135,12 +160,24 @@ class ActivityRecordSchema(BaseModel):
 
 
 class ActivityListResponse(BaseModel):
-    """Paginated activity list response."""
+    """Paginated activity list response.
+
+    ``next_cursor`` is populated **only** when the request used cursor mode
+    and another page exists; in offset mode it is always ``None``, so existing
+    clients see the field but no behaviour change.
+    """
 
     items: List[ActivityRecordSchema]
     total: int
     limit: int
     offset: int
+    next_cursor: Optional[str] = Field(
+        None,
+        description=(
+            "Opaque cursor for the next page (cursor mode only). "
+            "Null when using offset pagination or when there are no more rows."
+        ),
+    )
 
 
 # ---------------------------------------------------------------------------

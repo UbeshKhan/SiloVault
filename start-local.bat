@@ -38,37 +38,23 @@ set "UPLOADS_DIR=%PROJECT_ROOT%\uploads"
 echo [SiloVault] Database: %DATABASE_PATH%
 echo [SiloVault] Uploads: %UPLOADS_DIR%
 
-:: 6. Run database migrations
-echo.
-echo [SiloVault] Running database migrations...
-
-".venv\Scripts\python.exe" -m alembic upgrade head
-
-if errorlevel 1 (
-    echo.
-    echo [ERROR] Database migration failed.
-    echo Servers will not be started.
-    pause
-    exit /b 1
-)
-
-:: 7. Start backend
+:: 6. Start backend
 echo.
 echo [SiloVault] Starting backend...
 
 start "SiloVault Backend" /D "%PROJECT_ROOT%" cmd /k ".venv\Scripts\python.exe -m uvicorn backend.main:app --reload --host 127.0.0.1 --port 8000"
 
-:: 8. Start frontend
+:: 7. Start frontend
 echo [SiloVault] Starting frontend...
 
-start "SiloVault Frontend" /D "%PROJECT_ROOT%" cmd /k "npx.cmd serve frontend -l 3000"
+start "SiloVault Frontend" /D "%PROJECT_ROOT%\frontend" cmd /k "npx next dev -H 127.0.0.1 -p 3000"
 
 echo.
 echo ==========================================
 echo SiloVault servers are starting!
 echo ==========================================
 echo Backend:  http://127.0.0.1:8000
-echo Frontend: http://localhost:3000
+echo Frontend: http://127.0.0.1:3000
 echo ==========================================
 echo.
 echo Keep both server windows open.

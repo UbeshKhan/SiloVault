@@ -31,7 +31,7 @@ from typing import Any, Dict, List, Optional
 
 from sqlalchemy.orm import Session
 
-from backend.models import StorageAccount
+from backend.models import StorageAccount, StorageAccountRole
 
 
 # ---------------------------------------------------------------------------
@@ -493,6 +493,35 @@ class AccountManager:
         self._session.commit()
         self._session.refresh(account)
         return account
+
+    def delete_account(self, account_id: str) -> None:
+        """Delete an account record and its role associations.
+
+        Only the account row and its pure association rows are removed.  File
+        records, pending deletions and physical files are **not** touched: the
+        API layer must refuse deletion while those reference the account, so
+        this method is only called once nothing depends on it.
+
+        Parameters
+        ----------
+        account_id : str
+            The account's stable UUID identity.
+
+        Raises
+        ------
+        ValueError
+            If *account_id* is not found.
+        """
+        account = self._session.get(StorageAccount, account_id)
+        if account is None:
+            raise ValueError(f"Account {account_id!r} not found")
+        # Role assignments are account-owned join rows; leaving them behind
+        # would orphan rows pointing at a non-existent account.
+        self._session.query(StorageAccountRole).filter(
+            StorageAccountRole.account_id == account_id
+        ).delete(synchronize_session=False)
+        self._session.delete(account)
+        self._session.commit()
 
     def mark_connected(self, account_id: str) -> StorageAccount:
         """Mark an account as connected after successful authentication.

@@ -1,4 +1,4 @@
-﻿# Florence-2 Runtime Implementation for SiloVault M5.2.
+# Florence-2 Runtime Implementation for SiloVault M5.2.
 
 # This module provides a concrete implementation of the VisionRuntime protocol
 # using Microsoft's Florence-2 base model.  The runtime is designed for CPU-first
@@ -284,7 +284,7 @@ class Florence2Runtime:
                 try:
                     self._model_loader(descriptor, model_dir)
                     self._loaded_model = "injected-loaded"
-                    self._state = RuntimeState.LOADING
+                    self._state = RuntimeState.READY  # model fully loaded -> ready to execute
                     logger.info(
                         "Model '%s' loaded via injected loader", descriptor.identifier
                     )
@@ -314,11 +314,15 @@ class Florence2Runtime:
                 model = AutoModelForCausalLM.from_pretrained(
                     str(model_subdir),
                     torch_dtype=torch.float32,
+                    # Legacy Florence-2 remote code lacks the _supports_sdpa class
+                    # flag that newer transformers require; pin eager attention so
+                    # the SDPA auto-check does not fail on the custom model class.
+                    attn_implementation="eager",
                     trust_remote_code=True,
                     local_files_only=True,
                 )
                 self._loaded_model = {"processor": processor, "model": model}
-                self._state = RuntimeState.LOADING
+                self._state = RuntimeState.READY  # model fully loaded -> ready to execute
                 logger.info(
                     "Model '%s' loaded via lazy import from %s",
                     descriptor.identifier,
@@ -466,6 +470,12 @@ class Florence2Runtime:
                     max_new_tokens=1024,
                     do_sample=False,
                     num_beams=3,
+                    # The legacy Florence-2 remote code expects the old
+                    # tuple-of-tuples past_key_values layout; the new
+                    # EncoderDecoderCache returns (None, None, ...) entries
+                    # which crash its prepare_inputs_for_generation.
+                    # Disabling the KV cache keeps legacy code on its safe path.
+                    use_cache=False,
                 )
 
             generated_text = processor.batch_decode(
